@@ -1,9 +1,6 @@
-## Torus Gallery 1.2.1
+## Torus Gallery 1.2.2
 
-Fixes from a check of 1.2.0.
-
-- Bursts only count photos from the camera's own folders (and Pixel bursts), never screenshots or folders of downloads and saved chat photos, so "Keep the best" can only ever offer real bursts.
-- Resize or convert turns mirrored photos the right way.
-- Faster to open large albums and to rename big selections.
+- Photos stored mirrored (written by some apps and scanners) are now saved from the editor, and shared by "Blur faces and plates, then share", exactly the way they are shown. Before, the saved picture came out mirrored and blur boxes could land on the wrong side.
+- Faces are found, and words read, in mirrored photos the right way up.
 
 Download TorusGallery.apk below, or from https://torusapps.com/torus-gallery/
