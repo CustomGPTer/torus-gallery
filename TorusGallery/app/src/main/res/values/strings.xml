@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Torus Gallery</string>
+    <string name="share_safe">Share safe</string>
+    <string name="widget_name">Torus Gallery photo</string>
+    <string name="widget_description">One of your favourite photos, changed every half hour. Tap it to open the photo.</string>
+    <string name="widget_photo">A photo from your library</string>
+    <string name="widget_otd_name">Torus Gallery: On this day</string>
+    <string name="widget_otd_description">A photo taken on today\'s date in an earlier year, changed every hour. Tap it to see them all.</string>
+    <string name="widget_otd_photo">A photo taken on this day in an earlier year</string>
+    <string name="widget_otd_title">On this day</string>
+    <string name="widget_otd_none">Nothing from this day in other years</string>
+    <string name="pick_label">Torus Gallery</string>
+    <string name="add_to_private">Add to Private</string>
+</resources>

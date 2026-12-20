@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#ADA7FF" android:pathData="M24,24 m-22,0 a22,22 0 1,0 44,0 a22,22 0 1,0 -44,0" />
+    <!-- A camera: body, raised top, and a lens cut out of it. -->
+    <path android:fillColor="#15171C" android:fillType="evenOdd"
+        android:pathData="M15,17 h4 l2,-3 h6 l2,3 h4 a3,3 0 0 1 3,3 v11 a3,3 0 0 1 -3,3 h-18 a3,3 0 0 1 -3,-3 v-11 a3,3 0 0 1 3,-3 z M24,25.5 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0 Z" />
+</vector>

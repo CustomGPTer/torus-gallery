@@ -1,0 +1,10 @@
+# Never publish the signing key or the private handover notes
+keys/
+HANDOVER.txt
+
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+*.apk

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- A torus ring with a little landscape photo in its centre. -->
+    <path android:fillColor="#5A52C9" android:fillType="evenOdd"
+        android:pathData="M27,55 a27,27 0 1,0 54,0 a27,27 0 1,0 -54,0 Z M40,55 a14,14 0 1,0 28,0 a14,14 0 1,0 -28,0 Z" />
+    <path android:fillColor="#ADA7FF" android:fillType="evenOdd"
+        android:pathData="M27,53 a27,27 0 1,0 54,0 a27,27 0 1,0 -54,0 Z M40,55 a14,14 0 1,0 28,0 a14,14 0 1,0 -28,0 Z" />
+    <path android:strokeColor="#E8E5FF" android:strokeWidth="4" android:strokeLineCap="round" android:strokeAlpha="0.85"
+        android:pathData="M34.7,46.0 A20.5,20.5 0 0,1 61.0,33.7" />
+    <path android:fillColor="#FFC45C" android:pathData="M55.2,48 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0 Z" />
+    <path android:fillColor="#E8E5FF" android:pathData="M43.5,61 L50,52 L54,57 L57,53.5 L64.5,61 Z" />
+</vector>
