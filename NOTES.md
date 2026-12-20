@@ -1,7 +1,8 @@
-## Torus Gallery 1.2.3
+Torus Gallery 1.2.4
 
-- The Private album no longer locks itself for sitting idle while it is moving files in or out or making a backup, and the screen stays on while it works. If it is locked part way, anything not yet moved stays in the gallery untouched.
-- People keeps up with photos and albums that are moved or renamed, and a big library no longer slows the face scan down as it goes.
-- Slideshow music kept in a cloud drive no longer freezes the app while it loads.
+New
+- Torus Gallery is now open source under the GNU GPL version 3. Anyone can read the code, check what it does and build it themselves: github.com/CustomGPTer/torus-gallery
+- Settings > About and updates has an "Open source (GPL-3.0)" row that opens the source code and licence.
+- Each release is now checked automatically against the published source, file for file.
 
-Download TorusGallery.apk below, or from https://torusapps.com/torus-gallery/
+Nothing else has changed. Install over your current Torus Gallery to keep everything.
