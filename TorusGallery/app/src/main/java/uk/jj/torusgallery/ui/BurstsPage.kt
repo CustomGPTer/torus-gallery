@@ -89,7 +89,9 @@ fun BurstsScreen(nav: Nav) {
 @Composable
 private fun BurstCard(burst: List<MediaItem>, nav: Nav, ops: PhotoOps) {
     val ctx = LocalContext.current
-    val best = remember(burst) { Cleanup.best(burst).first() }
+    val rev = uk.jj.torusgallery.data.Indexer.rev
+    val faces = uk.jj.torusgallery.data.Faces.tick
+    val best = remember(burst, rev, faces) { Cleanup.bestOf(burst) }
     val title = burstTitle(burst)
     Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
@@ -107,7 +109,7 @@ private fun BurstCard(burst: List<MediaItem>, nav: Nav, ops: PhotoOps) {
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         )
-                        if (m.path == best.path) {
+                        if (m.path == best?.path) {
                             Text(
                                 "Best",
                                 style = MaterialTheme.typography.labelSmall,
@@ -121,7 +123,10 @@ private fun BurstCard(burst: List<MediaItem>, nav: Nav, ops: PhotoOps) {
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FilledTonalButton(onClick = { ops.delete(burst.filter { it.path != best.path }.map { it.file }) }) { Text("Keep the best") }
+                FilledTonalButton(
+                    enabled = best != null,
+                    onClick = { best?.let { b -> ops.delete(burst.filter { it.path != b.path }.map { it.file }) } },
+                ) { Text(if (best != null) "Keep the best" else "Not compared yet") }
                 OutlinedButton(onClick = { nav.push(Screen.AlbumView(Source.Paths(burst.map { it.path }, title))) }) { Text("Open") }
             }
         }

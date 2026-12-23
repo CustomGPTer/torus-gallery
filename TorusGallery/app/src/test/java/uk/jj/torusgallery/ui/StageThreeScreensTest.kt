@@ -129,6 +129,7 @@ class StageThreeScreensTest {
         Places.useGazetteer(null)
         Faces.clearForTests()
         Db.get(app).forgetAllFaces()
+        for (e in Db.get(app).binList()) Db.get(app).binRemove(e.id)
         Faces.finderFactory = { SquareFinder() }
         // Stand-ins for the face finder and text reader used by Blur: one face and one number plate.
         uk.jj.torusgallery.data.Redact.faces = { listOf(android.graphics.RectF(80f, 150f, 320f, 390f)) }

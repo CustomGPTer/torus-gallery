@@ -64,6 +64,39 @@ class PdfWriterTest {
         File("build/test-output/sample-report.pdf").writeBytes(pdf)
     }
 
+    /** Stands in for the phone's lettering: every letter as wide as half the type size. */
+    private class Ink : PdfInk {
+        val drawn = ArrayList<String>()
+        override fun width(s: String, size: Float, bold: Boolean) = s.length * size / 2
+        override fun room(s: String, size: Float, bold: Boolean, maxWidth: Float) = minOf(s.length, (maxWidth / (size / 2)).toInt())
+        override fun draw(s: String, size: Float, bold: Boolean, grey: Boolean): PdfImage? {
+            drawn.add(s)
+            return PdfImage(byteArrayOf(1, 2, 3), (s.length * size * 2).toInt().coerceAtLeast(1), (size * 5).toInt())
+        }
+    }
+
+    @Test fun writingFromAnywhereInTheWorldIsShown() {
+        val ink = Ink()
+        val out = ByteArrayOutputStream()
+        PdfWriter(out).write("報告書", "1 photo", listOf(PdfEntry("写真.jpg", "17 Nov 2026", listOf("5/5 stars"), "Просто заметка. ".repeat(20))), ink) { null }
+        val text = String(out.toByteArray(), Charsets.ISO_8859_1)
+        assertTrue(ink.drawn.contains("報告書"))
+        assertTrue(ink.drawn.contains("写真.jpg"))
+        assertTrue(ink.drawn.any { it.startsWith("Просто заметка.") })
+        assertTrue("English is still real text", text.contains("(1 photo)"))
+        assertTrue("the title is right in the file's details too", text.contains("/Title <FEFF5831544A66F8>"))
+        assertEquals(ink.drawn.size, Regex("/Subtype /Image").findAll(text).count())
+    }
+
+    @Test fun aVeryLongWordIsCarriedOnNotLost() {
+        val long = "x".repeat(300)
+        val lines = PdfWriter.wrap("before $long after", 9f, 300f, 20)
+        assertEquals(long, lines.drop(1).joinToString("").removeSuffix(" after").removeSuffix("after"))
+        val began = System.nanoTime()
+        PdfWriter.fit("word ".repeat(100_000), 9f, 300f, false)
+        assertTrue("quick, however long it is", System.nanoTime() - began < 1_000_000_000L)
+    }
+
     @Test fun emptyReportStillHasAPage() {
         val text = String(sample(0), Charsets.ISO_8859_1)
         assertEquals(1, Regex("/Type /Page\\b").findAll(text).count())

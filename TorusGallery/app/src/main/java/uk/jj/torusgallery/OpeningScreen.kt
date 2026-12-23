@@ -13,8 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,7 +87,8 @@ fun OpeningScreen(
             .fillMaxSize()
             .graphicsLayer { alpha = 1f - out.value }
             .background(background)
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+            // Keeps touches from reaching what is underneath, without claiming to be a button.
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } }
             .semantics { contentDescription = name },
         contentAlignment = Alignment.Center,
     ) {

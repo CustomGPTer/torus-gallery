@@ -25,6 +25,25 @@ object VideoEdit {
      * sound if [mute] is set. Returns the new file, or null if it could not
      * be done. The original is never changed.
      */
+    /** Where a cut asked for at [startMs] will really begin: on the key picture at or before it. */
+    fun realStart(src: File, startMs: Long): Long {
+        if (startMs <= 0) return 0
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(src.path)
+            for (i in 0 until ex.trackCount) if (ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                ex.selectTrack(i)
+                ex.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                return (ex.sampleTime / 1000).coerceIn(0, startMs)
+            }
+            startMs
+        } catch (_: Exception) {
+            startMs
+        } finally {
+            try { ex.release() } catch (_: Exception) {}
+        }
+    }
+
     fun cut(src: File, startMs: Long, endMs: Long, mute: Boolean): File? {
         val dir = src.parentFile ?: return null
         val name = Naming.uniqueName(Naming.base(src.name) + (if (mute && startMs <= 0 && endMs <= 0) "_silent" else "_cut") + ".mp4") { File(dir, it).exists() }
@@ -39,17 +58,19 @@ object VideoEdit {
             muxer = MediaMuxer(tmp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val map = HashMap<Int, Int>()
             var biggest = 1 shl 20
+            var pictures = false
             for (i in 0 until extractor.trackCount) {
                 val f = extractor.getTrackFormat(i)
                 val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
                 val video = mime.startsWith("video/")
                 val audio = mime.startsWith("audio/")
                 if (!video && !(audio && !mute)) continue
+                if (video) pictures = true
                 extractor.selectTrack(i)
                 map[i] = muxer.addTrack(f)
                 if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) biggest = maxOf(biggest, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
             }
-            if (map.isEmpty()) return null
+            if (map.isEmpty() || !pictures) return null
             // Which way up the video is held is a note in the file, not part of the pictures.
             val r = MediaMetadataRetriever()
             try {

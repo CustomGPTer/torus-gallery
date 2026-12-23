@@ -109,4 +109,15 @@ class GeoTest {
         assertEquals(-2L, p.signed())
         assertTrue(p.done)
     }
+
+    @Test fun everyPlaceFitsEvenOnAWideScreen() {
+        val points = listOf(64.1 to -21.9, -33.9 to 151.2, -34.6 to -58.4)
+        for ((w, h) in listOf(1080 to 1600, 2400 to 700)) {
+            val (cx, cy, world) = Geo.fit(points, w, h, 1.0, 1e12)
+            for ((la, lo) in points) {
+                assertTrue(kotlin.math.abs(Geo.x(lo) - cx) * world <= w / 2.0)
+                assertTrue(kotlin.math.abs(Geo.y(la) - cy) * world <= h / 2.0)
+            }
+        }
+    }
 }

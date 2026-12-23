@@ -73,11 +73,12 @@ fun AlbumScreen(source: Source, nav: Nav) {
     val all = Library.all
     val sort = Prefs.itemSort
     val favs = Favs.count
-    val read = if (smart == Smart.MOTION || smart == Smart.LOCATED) Scanner.verdicts.size / 40 else 0
+    val read = if (smart == Smart.MOTION || smart == Smart.LOCATED) Scanner.rev else 0
     val tag = (source as? Source.Tag)?.tag
     val metaTick = if (tag != null || smart == Smart.STARRED) uk.jj.torusgallery.data.Meta.tick else 0
-    val looked = if (smart == Smart.SELFIES) uk.jj.torusgallery.data.Indexer.done / 50 else 0
-    val items = remember(source, all, sort, favs, read, metaTick, looked) { Library.items(source) }
+    val looked = if (smart == Smart.SELFIES) uk.jj.torusgallery.data.Indexer.rev else 0
+    val day = if (smart == Smart.ON_THIS_DAY) rememberDay() else 0L
+    val items = remember(source, all, sort, favs, read, metaTick, looked, day) { Library.items(source) }
     val albums = Library.albums
     val children = remember(dir, albums) { if (dir == null) emptyList() else Store.childAlbums(dir, albums) }
     val session by SessionBus.state.collectAsState()
@@ -261,7 +262,7 @@ fun AlbumScreen(source: Source, nav: Nav) {
             confirmLabel = "Create",
             onDismiss = { newInside = false },
             onSubmit = { typed ->
-                val r = Store.createAlbum(File(dir), typed)
+                val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Store.createAlbum(File(dir), typed) }
                 val made = r.getOrNull()
                 if (made != null) {
                     nav.push(Screen.AlbumView(Source.Dir(made.path)))

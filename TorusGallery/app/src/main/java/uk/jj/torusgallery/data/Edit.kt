@@ -29,8 +29,16 @@ import kotlin.math.sin
 /** A point on the picture, as fractions of its width and height (0 to 1). */
 data class Pt(val x: Float, val y: Float)
 
-/** A rectangle on the picture, as fractions of its width and height. */
-data class Box(val l: Float, val t: Float, val r: Float, val b: Float) {
+/** How far a picture was straightened and stretched when something was placed on it. */
+data class Lean(val straighten: Float = 0f, val upright: Float = 0f, val sideways: Float = 0f) {
+    companion object { val NONE = Lean() }
+}
+
+/**
+ * A rectangle on the picture, as fractions of its width and height. [at] is how the picture was leaning when it was
+ * placed: a blurred box is tied to what is under it, so when the picture is straightened later the box goes with it.
+ */
+data class Box(val l: Float, val t: Float, val r: Float, val b: Float, val at: Lean = Lean.NONE) {
     val w: Float get() = r - l
     val h: Float get() = b - t
     companion object { val FULL = Box(0f, 0f, 1f, 1f) }
@@ -77,6 +85,7 @@ data class EditSpec(
     val labels: List<Label> = emptyList(),
 ) {
     val changed: Boolean get() = this != EditSpec()
+    val lean: Lean get() = Lean(straighten, upright, sideways)
     val turned: Boolean get() = Math.floorMod(quarter, 2) == 1
 }
 
@@ -134,6 +143,36 @@ object Editing {
         return max(c + (h / w) * s, c + (w / h) * s)
     }
 
+    /** What straightening and perspective do to a point of a [w] by [h] picture. */
+    private fun leaning(at: Lean, w: Float, h: Float): android.graphics.Matrix {
+        val m = android.graphics.Matrix()
+        if (at.straighten != 0f) {
+            val z = coverZoom(w, h, at.straighten)
+            m.postScale(z, z, w / 2f, h / 2f)
+            m.postRotate(at.straighten, w / 2f, h / 2f)
+        }
+        if (!uk.jj.torusgallery.core.Keystone.isFlat(at.upright, at.sideways)) {
+            val k = android.graphics.Matrix()
+            k.setPolyToPoly(
+                uk.jj.torusgallery.core.Keystone.quad(w, h, at.upright, at.sideways), 0,
+                uk.jj.torusgallery.core.Keystone.frame(w, h), 0, 4,
+            )
+            m.postConcat(k)
+        }
+        return m
+    }
+
+    /** The four corners a box has now, in a [w] by [h] picture leaning as [now], after having been placed when it leaned some other way. */
+    fun cornersNow(b: Box, now: Lean, w: Float, h: Float): FloatArray {
+        val p = floatArrayOf(b.l * w, b.t * h, b.r * w, b.t * h, b.r * w, b.b * h, b.l * w, b.b * h)
+        if (b.at == now) return p
+        val back = android.graphics.Matrix()
+        if (!leaning(b.at, w, h).invert(back)) return p
+        back.postConcat(leaning(now, w, h))
+        back.mapPoints(p)
+        return p
+    }
+
     /**
      * Carries out [spec] on [src] and returns the new picture. With [cropped]
      * off the crop is left out, which is what the crop tool itself shows.
@@ -189,9 +228,15 @@ object Editing {
             val flat = Canvas(out)
             val blocky = Paint().apply { isFilterBitmap = false }
             for (b in spec.blurs) {
+                val same = b.at == spec.lean
+                val q = cornersNow(b, spec.lean, stageW.toFloat(), stageH.toFloat())
+                for (i in 0 until 8 step 2) { q[i] = (q[i] - cl) * k; q[i + 1] = (q[i + 1] - ct) * k }
+                val xs = floatArrayOf(q[0], q[2], q[4], q[6])
+                val ys = floatArrayOf(q[1], q[3], q[5], q[7])
+                val spare = if (same) 0 else 2
                 val r = Rect(
-                    ((b.l * stageW - cl) * k).roundToInt().coerceIn(0, outW), ((b.t * stageH - ct) * k).roundToInt().coerceIn(0, outH),
-                    ((b.r * stageW - cl) * k).roundToInt().coerceIn(0, outW), ((b.b * stageH - ct) * k).roundToInt().coerceIn(0, outH),
+                    (xs.min().roundToInt() - spare).coerceIn(0, outW), (ys.min().roundToInt() - spare).coerceIn(0, outH),
+                    (xs.max().roundToInt() + spare).coerceIn(0, outW), (ys.max().roundToInt() + spare).coerceIn(0, outH),
                 )
                 if (r.width() < 2 || r.height() < 2) continue
                 val block = max(6f, min(stageW, stageH) * k / 36f)
@@ -283,9 +328,7 @@ object Editing {
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val o = Export.orientationOf(file)
         val mirrored = Export.isMirrored(o)
-        val limit = if (mirrored) MAX_PIXELS / 2 else MAX_PIXELS
-        var sample = 1
-        while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > limit) sample *= 2
+        val sample = sampleFor(bounds.outWidth, bounds.outHeight, mirrored)
         val src = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -298,6 +341,26 @@ object Editing {
      * carries nothing hidden: no date, place, camera or preview picture (which would still show what was
      * blurred), and goes out under a plain name ("Photo_0004.jpg").
      */
+    /** The largest size [file] can be edited at, when that is less than its own size. Null when it can be saved whole. */
+    fun reducedTo(file: File): Pair<Int, Int>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val o = Export.orientationOf(file)
+        val s = sampleFor(bounds.outWidth, bounds.outHeight, Export.isMirrored(o))
+        if (s == 1) return null
+        val w = bounds.outWidth / s
+        val h = bounds.outHeight / s
+        return if (exifQuarter(o) % 2 == 1 || o == ExifInterface.ORIENTATION_TRANSPOSE || o == ExifInterface.ORIENTATION_TRANSVERSE) h to w else w to h
+    }
+
+    private fun sampleFor(w: Int, h: Int, mirrored: Boolean): Int {
+        val limit = if (mirrored) MAX_PIXELS / 2 else MAX_PIXELS
+        var sample = 1
+        while (w.toLong() * h / (sample.toLong() * sample) > limit) sample *= 2
+        return sample
+    }
+
     fun forSharing(ctx: Context, file: File, spec: EditSpec): File? {
         val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
         val out = File(dir, Naming.forSharing(Prefs.nextShareSeq(), "jpg"))
@@ -359,12 +422,16 @@ object Editing {
         if (!file.isFile) return null
         val ext = when (o.format) { "png" -> "png"; "webp" -> "webp"; else -> "jpg" }
         val sameKind = Naming.ext(file.name).let { it == ext || (it == "jpeg" && ext == "jpg") }
-        val replace = !o.asCopy && sameKind
+        // An original is never swapped for a smaller one that was meant to be the same size.
+        val replace = !o.asCopy && sameKind && !(o.maxSide == 0 && reducedTo(file) != null)
+        val meta = Meta.of(file.path)
+        val fav = Favs.isFav(file.path)
         val dest = if (replace) file else File(dir, Naming.uniqueName(Naming.base(file.name) + "_edit." + ext) { File(dir, it).exists() })
         val tmp = File(dir, Store.tempName(dest.name))
         val time = file.lastModified()
         var src: Bitmap? = null
         var out: Bitmap? = null
+        var finished: File? = null
         try {
             // The preview was edited the right way up; the stored picture may be on its side, or mirrored.
             val (opened, wanted) = openForEdit(file, spec) ?: return null
@@ -377,7 +444,6 @@ object Editing {
                 "webp" -> Bitmap.CompressFormat.WEBP_LOSSY
                 else -> Bitmap.CompressFormat.JPEG
             }
-            tmp.delete()
             val ok = FileOutputStream(tmp).use { out.compress(kind, o.quality.coerceIn(40, 100), it) }
             if (!ok || tmp.length() == 0L) {
                 tmp.delete()
@@ -401,19 +467,23 @@ object Editing {
             // A copy sits just after the original in the timeline; a replacement keeps its place.
             tmp.setLastModified(if (replace) time else time + 1000)
             // Replacing keeps a way back: the original goes to the bin first, then the edit takes its name.
-            val done = if (replace) Store.toBin(ctx, listOf(file)).isNotEmpty() && tmp.renameTo(dest) else tmp.renameTo(dest)
-            if (!done) {
+            val binned = if (replace) Store.toBin(ctx, listOf(file)) else emptyList()
+            if ((replace && binned.isEmpty()) || !tmp.renameTo(dest)) {
                 tmp.delete()
+                // The edit could not take its place, so the original comes straight back out of the bin.
+                if (binned.isNotEmpty()) Store.restore(ctx, binned)
                 return null
             }
+            // From here the edit is saved. Trouble with its notes does not undo that.
+            finished = dest
             dest.setLastModified(if (replace) time else time + 1000)
             // Tags, note and stars belong to the edited picture too.
-            val meta = Meta.of(file.path)
             if (!meta.isEmpty) Meta.save(ctx, listOf(dest)) { meta }
+            if (replace && fav) Favs.set(ctx, listOf(dest.path), true)
             return dest
         } catch (e: Throwable) {
             tmp.delete()
-            return null
+            return finished
         } finally {
             src?.recycle()
             out?.recycle()

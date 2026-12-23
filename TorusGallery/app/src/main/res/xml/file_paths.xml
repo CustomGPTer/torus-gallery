@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-path name="storage" path="." />
+    <!-- Memory cards and USB sticks. Only the one file being handed over can be read, and only by the app it goes to. -->
+    <root-path name="cards" path="storage/" />
     <cache-path name="share" path="share/" />
 </paths>

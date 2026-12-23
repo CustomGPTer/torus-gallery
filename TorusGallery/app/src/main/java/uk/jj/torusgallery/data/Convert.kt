@@ -39,6 +39,9 @@ object Convert {
     fun nameFor(original: String, format: String, maxSide: Int): String =
         Naming.base(original) + (if (maxSide > 0) "_$maxSide" else "") + "." + format
 
+    /** Thrown when a photo has more dots than this phone can open at once, so the size asked for cannot be given. */
+    class TooBig : Exception()
+
     /** Makes one copy. Null if this photo could not be done; nothing is left behind then. */
     fun one(ctx: Context, file: File, format: String, maxSide: Int, quality: Int): File? {
         if (!canConvert(file.name)) return null
@@ -55,6 +58,8 @@ object Convert {
         while (longest / (sample * 2) >= target) sample *= 2
         val limit = budget()
         while (w.toLong() * h / (sample.toLong() * sample) > limit) sample *= 2
+        // Smaller than was asked for is not what was asked for.
+        if (longest / sample < target - 1) throw TooBig()
 
         val name = Naming.uniqueName(nameFor(file.name, format, if (target < longest) target else 0)) { File(dir, it).exists() }
         val dest = File(dir, name)

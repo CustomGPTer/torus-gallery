@@ -155,6 +155,7 @@ object Prefs {
     fun init(ctx: Context) {
         if (::sp.isInitialized) return
         sp = ctx.applicationContext.getSharedPreferences("torusgallery", Context.MODE_PRIVATE)
+        repair()
         load()
     }
 
@@ -182,35 +183,84 @@ object Prefs {
         return out
     }
 
-    /** Puts settings from a backup file in place and starts using them. Returns how many were set. */
-    fun importAll(list: org.json.JSONArray): Int {
-        val e = sp.edit()
-        var n = 0
+    /** Every setting there is, the kind of value it holds, and which values make sense. Anything else in a file is not a setting of ours. */
+    private val KNOWN: Map<String, (Any) -> Boolean> = HashMap<String, (Any) -> Boolean>().apply {
+        val yesNo: (Any) -> Boolean = { it is Boolean }
+        for (k in listOf(
+            "wallpaperColours", "showSafePill", "introDone", "showJunk", "searchInside", "faces", "slideMotion", "writeMeta", "hdr", "keepScreenOn",
+            "autoPlay", "loopVideos", "startMuted", "allowLocation", "allowDate", "allowDevice", "allowSettings", "allowThumbnail", "allowSamsung",
+            "allowMotion", "keepRotation", "keepColour", "resetFileDate", "keepOriginal", "cleanShots", "autoStampTime", "autoStampCoords",
+            "includeVideo", "lockOn", "secureScreen",
+        )) put(k, yesNo)
+        fun oneOf(vararg v: String): (Any) -> Boolean = { it is String && it in v }
+        put("theme", oneOf(THEME_DARK, THEME_LIGHT, THEME_SYSTEM))
+        put("startTab", { it is String && it.length < 40 })
+        put("albumSort", oneOf(SORT_NEWEST, SORT_NAME, SORT_COUNT))
+        put("itemSort", oneOf(ITEMS_NEWEST, ITEMS_OLDEST, ITEMS_NAME, ITEMS_SIZE))
+        put("shareMode", oneOf(SHARE_ASK, SHARE_SAFE, SHARE_AS_IS))
+        put("naming", oneOf(NAMING_ORIGINAL, NAMING_ALBUM))
+        put("fileWhen", oneOf(WHEN_CLOSE, WHEN_LIVE))
+        put("frameFormat", oneOf("png", "jpg"))
+        put("convertFormat", { it is String && it.length < 10 })
+        fun whole(r: IntRange): (Any) -> Boolean = { it is Int && it in r }
+        put("columns", whole(MIN_COLUMNS..MAX_COLUMNS)); put("albumColumns", whole(2..3))
+        put("convertSide", whole(0..100_000)); put("convertQuality", whole(1..100)); put("slideSeconds", whole(1..600)); put("lockAfter", whole(0..86_400))
+        put("shareSeq", whole(0..Int.MAX_VALUE))
+        for (k in listOf("slideMusic", "slideMusicName", "covers", "lastShootDir", "recentShootDirs")) put(k) { it is String }
+        for (k in listOf("excluded", "pinned", "created", "cleanAlbums")) put(k) { v -> v is Set<*> && v.all { it is String } }
+    }
+
+    private fun fits(key: String, v: Any): Boolean? = if (key.startsWith("seq:")) v is Int && v >= 0 else KNOWN[key]?.invoke(v)
+
+    /** A saved value of the wrong kind (put there by a damaged backup in an older version) would stop the app opening. It goes back to the usual. */
+    private fun repair() {
+        val bad = sp.all.filter { (k, v) -> v != null && KNOWN.containsKey(k) && fits(k, v) == false }.keys
+        if (bad.isNotEmpty()) sp.edit().apply { bad.forEach { remove(it) } }.commit()
+    }
+
+    /** The settings in a backup file, checked. Null when any of them is damaged, so that half a set is never used. */
+    private fun checked(list: org.json.JSONArray): Map<String, Any>? {
+        val out = LinkedHashMap<String, Any>()
         for (i in 0 until list.length()) {
-            val o = list.optJSONObject(i) ?: continue
+            val o = list.optJSONObject(i) ?: return null
             val key = o.optString("k")
-            if (key.isEmpty() || personal(key)) continue
-            try {
-                when (o.optString("t")) {
-                    "b" -> e.putBoolean(key, o.getBoolean("v"))
-                    "i" -> e.putInt(key, o.getInt("v"))
-                    "l" -> e.putLong(key, o.getLong("v"))
-                    "f" -> e.putFloat(key, o.getDouble("v").toFloat())
-                    "s" -> e.putString(key, o.getString("v"))
-                    "ss" -> {
-                        val a = o.getJSONArray("v")
-                        e.putStringSet(key, (0 until a.length()).mapTo(HashSet()) { a.getString(it) })
-                    }
-                    else -> continue
-                }
-                n++
-            } catch (_: Exception) {
+            if (key.isEmpty()) return null
+            if (personal(key) || (!KNOWN.containsKey(key) && !key.startsWith("seq:"))) continue
+            val raw = o.opt("v") ?: return null
+            val v: Any = when (o.optString("t")) {
+                "b" -> raw as? Boolean
+                "i" -> raw as? Int
+                "s" -> raw as? String
+                "ss" -> (raw as? org.json.JSONArray)?.let { a -> (0 until a.length()).map { a.opt(it) as? String ?: return null }.toHashSet() }
+                else -> null
+            } ?: return null
+            if (fits(key, v) != true || out.put(key, v) != null) return null
+        }
+        return out
+    }
+
+    /** The value a backup file gives for one on-or-off setting, if it has a sound one. */
+    fun inBackup(list: org.json.JSONArray?, key: String): Boolean? {
+        for (i in 0 until (list?.length() ?: 0)) { val o = list!!.optJSONObject(i) ?: continue; if (o.optString("k") == key) return o.opt("v") as? Boolean }
+        return null
+    }
+
+    /** Puts settings from a backup file in place and starts using them. Returns how many were set, or -1 when they are damaged and none were. */
+    fun importAll(list: org.json.JSONArray): Int {
+        val all = checked(list) ?: return -1
+        val e = sp.edit()
+        for ((key, v) in all) {
+            when (v) {
+                is Boolean -> e.putBoolean(key, v)
+                is Int -> e.putInt(key, v)
+                is String -> e.putString(key, v)
+                is Set<*> -> e.putStringSet(key, v.mapTo(HashSet()) { it as String })
             }
         }
         e.commit()
         load()
         bump()
-        return n
+        return all.size
     }
 
     private fun load() {
@@ -426,24 +476,63 @@ object Prefs {
 
     // --- A session the phone may cut short ---
 
-    class Dangling(val start: Long, val lastSeen: Long, val dir: String)
+    /**
+     * One shot the session has taken on: where the camera put it, the album it is meant for, and how it looked.
+     * [moved] is set once it is being moved. [tried] is true for one that could not be filed.
+     */
+    class Shot(val dir: String, val name: String, val target: String, val size: Long, val mtime: Long, val moved: String = "", val tried: Boolean = false)
+
+    /** [shots] is null for a session from a version that did not keep the list. [ended]: it finished, but could not file these. */
+    class Dangling(val start: Long, val lastSeen: Long, val dir: String, val shots: List<Shot>?, val ended: Boolean)
 
     fun sessionBegan(start: Long, dir: String) {
-        sp.edit().putLong("sessionStart", start).putLong("sessionSeen", start).putString("sessionDir", dir).apply()
+        sp.edit().putLong("sessionStart", start).putLong("sessionSeen", start).putString("sessionDir", dir).putBoolean("sessionOver", false).apply()
     }
 
     fun sessionBeat(now: Long, dir: String) {
         sp.edit().putLong("sessionSeen", now).putString("sessionDir", dir).apply()
     }
 
+    /** The shots not yet dealt with, written down each time that changes, so a session cut short can be finished shot by shot. */
+    fun sessionShots(list: List<Shot>) {
+        val a = org.json.JSONArray()
+        for (s in list) a.put(
+            JSONObject().put("d", s.dir).put("n", s.name).put("t", s.target).put("s", s.size).put("m", s.mtime).put("to", s.moved).put("x", s.tried),
+        )
+        sp.edit().putString("sessionShots", a.toString()).commit()
+    }
+
     fun sessionEnded() {
-        sp.edit().remove("sessionStart").remove("sessionSeen").remove("sessionDir").apply()
+        sp.edit().remove("sessionStart").remove("sessionSeen").remove("sessionDir").remove("sessionShots").remove("sessionOver").apply()
+    }
+
+    /** The session is over, but [left] are still in the camera's folder. They are offered again next time the app is opened. */
+    fun sessionLeft(left: List<Shot>) {
+        if (left.isEmpty()) return sessionEnded()
+        sessionShots(left)
+        sp.edit().putBoolean("sessionOver", true).apply()
     }
 
     /** A session that began but never finished, if there is one. */
     fun danglingSession(): Dangling? {
         val start = sp.getLong("sessionStart", 0L)
         if (start == 0L) return null
-        return Dangling(start, sp.getLong("sessionSeen", start), sp.getString("sessionDir", "") ?: "")
+        val shots = try {
+            sp.getString("sessionShots", null)?.let { t ->
+                val a = org.json.JSONArray(t)
+                (0 until a.length()).map { i ->
+                    val o = a.getJSONObject(i)
+                    Shot(o.getString("d"), o.getString("n"), o.getString("t"), o.getLong("s"), o.getLong("m"), o.optString("to"), o.optBoolean("x"))
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        return Dangling(start, sp.getLong("sessionSeen", start), sp.getString("sessionDir", "") ?: "", shots, sp.getBoolean("sessionOver", false))
     }
+
+    /** Filed shots whose hidden details should have come out and did not. */
+    var unclean: List<String>
+        get() = (sp.getString("sessionUnclean", "") ?: "").split('\n').filter { it.isNotEmpty() }
+        set(v) { sp.edit().putString("sessionUnclean", v.distinct().joinToString("\n")).apply() }
 }

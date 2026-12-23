@@ -49,7 +49,6 @@ class OnThisDayWidget : AppWidgetProvider() {
         /** Photos from today's date in earlier years, from the phone's own index (the app may not be open). */
         fun candidates(ctx: Context, now: Long): List<Found> {
             val out = ArrayList<Found>()
-            val hidden = Prefs.excluded
             try {
                 ctx.contentResolver.query(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
@@ -62,8 +61,7 @@ class OnThisDayWidget : AppWidgetProvider() {
                         if (!OnThisDay.test(taken, now)) continue
                         val name = path.substringAfterLast('/')
                         if (!Naming.isMedia(name, includeVideo = false) || Naming.isGif(name) || Naming.isRaw(name)) continue
-                        val dir = path.substringBeforeLast('/')
-                        if (hidden.any { Naming.isInside(dir, it) }) continue
+                        if (!uk.jj.torusgallery.data.Library.mayShow(path)) continue
                         out.add(Found(path, taken))
                     }
                 }

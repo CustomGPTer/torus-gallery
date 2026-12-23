@@ -133,7 +133,9 @@ fun PlacesScreen(nav: Nav) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1.15f).background(Color(if (dark) MapRender.DARK.sea else MapRender.LIGHT.sea))) {
                 val w = constraints.maxWidth
                 val h = constraints.maxHeight
-                val minWorld = max(w.toDouble(), h * 0.9)
+                // As far out as it takes to see every pin, even when that leaves some sea round the edges.
+                val points = remember(located) { located.map { it.second.lat to it.second.lon } }
+                val minWorld = kotlin.math.min(max(w.toDouble(), h * 0.9), Geo.fit(points, w, h, 1.0, 1e12).third)
                 val maxWorld = 256.0 * 8192 * density
                 fun clamp() {
                     world = world.coerceIn(minWorld, maxWorld)
@@ -145,7 +147,7 @@ fun PlacesScreen(nav: Nav) {
                 // First time in (or after "show every place"): frame all the pins.
                 LaunchedEffect(world == 0.0, w, h) {
                     if (world == 0.0 && w > 0 && h > 0) {
-                        val (fx, fy, fw) = Geo.fit(located.map { it.second.lat to it.second.lon }, w, h, minWorld, 256.0 * 96 * density)
+                        val (fx, fy, fw) = Geo.fit(points, w, h, minWorld, 256.0 * 96 * density)
                         cx = fx
                         cy = fy
                         world = fw

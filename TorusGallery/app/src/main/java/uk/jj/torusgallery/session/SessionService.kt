@@ -56,13 +56,21 @@ class SessionService : Service() {
         val folder: String,
         val time: Long,
         val snapshot: Map<String, Set<String>>,
-    )
+    ) {
+        /** Asked to stop, perhaps before it had even begun. */
+        @Volatile var stopped = false
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
 
     @Volatile private var target = ""
-    @Volatile private var stopRequested = false
+    /** Which album was in use from when, oldest first. */
+    private val switches = ArrayList<Pair<Long, String>>()
+    @Volatile private var current: PendingStart? = null
+    @Volatile private var tracker: SessionTracker? = null
+    /** Looking in the camera's folder and changing album never happen at once. */
+    private val looking = Any()
     @Volatile private var finishing = false
     @Volatile private var next: PendingStart? = null
 
@@ -78,7 +86,12 @@ class SessionService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val folder = intent.getStringExtra(EXTRA_FOLDER) ?: ""
-                goForeground(runningNotification(folder.ifEmpty { target }, 0))
+                if (!goForeground(runningNotification(folder.ifEmpty { target }, 0))) {
+                    // Without its notification the phone can end a session at any moment, so none is started.
+                    if (folder.isNotEmpty()) toast("The phone would not let the session start. Shots will stay in the Camera album.")
+                    if (job == null) stopSelf()
+                    return START_NOT_STICKY
+                }
                 if (folder.isEmpty()) {
                     if (job == null) shutDown()
                     return START_NOT_STICKY
@@ -87,8 +100,9 @@ class SessionService : Service() {
                 // the camera opens, so only shots taken after this are filed.
                 val ps = PendingStart(folder, System.currentTimeMillis(), snapshotNow())
                 if (job != null) {
-                    if (finishing) next = ps else switchTo(folder)
+                    if (finishing || current?.stopped == true) next = ps else switchTo(folder)
                 } else {
+                    current = ps
                     launchLoop(ps)
                 }
             }
@@ -98,7 +112,10 @@ class SessionService : Service() {
                 else if (job == null) stopSelf()
             }
             ACTION_STOP -> {
-                if (job != null) stopRequested = true else stopSelf()
+                // Every start asked for so far, even one that has not got going yet.
+                current?.stopped = true
+                next?.stopped = true
+                if (job == null) stopSelf()
             }
             else -> if (job == null) stopSelf()
         }
@@ -106,7 +123,13 @@ class SessionService : Service() {
     }
 
     private fun switchTo(folder: String) {
-        target = folder
+        synchronized(looking) {
+            val now = System.currentTimeMillis()
+            // Whatever the camera has already saved belongs to the album in use until now.
+            tracker?.let { if (it.acceptNew) scanDirs(it, now, null) }
+            switches.add(now to folder)
+            target = folder
+        }
         Prefs.useShootDir(folder)
         val s = SessionBus.state.value
         SessionBus.state.value = s.copy(folderRel = folder)
@@ -114,16 +137,23 @@ class SessionService : Service() {
         refreshTile()
     }
 
-    private fun goForeground(n: Notification) {
-        try {
+    private fun toast(msg: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(applicationContext, msg, android.widget.Toast.LENGTH_LONG).show() }
+    }
+
+    /** False when the phone refused. */
+    private fun goForeground(n: Notification): Boolean {
+        return try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             } else {
                 startForeground(NOTIF_ID, n)
             }
+            true
         } catch (e: Exception) {
             // Should not happen (a session is always started from something the
             // user tapped), but never crash the app over it.
+            false
         }
     }
 
@@ -138,12 +168,16 @@ class SessionService : Service() {
             while (ps != null) {
                 try {
                     runSession(ps)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Prefs.sessionEnded()
+                    // Its list of shots is kept, so they are offered again when the app is next opened.
+                    tracker = null
                 }
                 ps = withContext(Dispatchers.Main) {
                     val n = next
                     next = null
+                    current = n
                     if (n == null) {
                         job = null
                         finishing = false
@@ -161,17 +195,25 @@ class SessionService : Service() {
 
     private suspend fun runSession(ps: PendingStart) {
         finishing = false
-        stopRequested = false
-        target = ps.folder
+        synchronized(looking) {
+            target = ps.folder
+            switches.clear()
+            switches.add(0L to ps.folder)
+        }
         Prefs.useShootDir(ps.folder)
 
         val tracker = SessionTracker(ps.time, SETTLE_MS, Prefs.includeVideo, ps.snapshot)
         val live = Prefs.fileWhen == Prefs.WHEN_LIVE
-        val watcher = if (Perms.usage(this)) ForegroundWatcher(this, CameraLauncher.cameraPackage(this)) else null
+        var watcher = if (Perms.usage(this)) ForegroundWatcher(this, CameraLauncher.cameraPackage(this)) else null
         val rule = ForegroundRule(ps.time)
         val power = getSystemService(PowerManager::class.java)
         val counts = LinkedHashMap<String, Int>()
         val pairNames = HashMap<String, String>()
+        // Shots an earlier session could not file are still on the list after this one.
+        carried = Prefs.danglingSession()?.shots.orEmpty().filter { File(it.dir, it.name).exists() }
+        unclean.clear()
+        written = ""
+        this.tracker = tracker
 
         Prefs.sessionBegan(ps.time, target)
         SessionBus.state.value = SessionUi(active = true, folderRel = target)
@@ -188,16 +230,22 @@ class SessionService : Service() {
         // ---- While the camera is open ----
         while (true) {
             val now = System.currentTimeMillis()
-            scanDirs(tracker, now, null)
+            synchronized(looking) { scanDirs(tracker, now, null) }
+            remember(tracker)
             if (tracker.detectedCount != lastDetected) {
                 lastDetected = tracker.detectedCount
                 lastDetect = now
             }
             if (live) fileAll(tracker.ready(now, photosOnly = true), tracker, pairNames, counts)
 
-            if (stopRequested) break
+            if (ps.stopped) break
+            // Usage access taken away part way: what was seen last is no longer news, so it goes on as it would without it.
+            if (watcher != null && !Perms.usage(this)) {
+                watcher = null
+                lastDetect = now
+            }
             val front: Kind? = when {
-                watcher != null -> watcher.poll(now)
+                watcher != null -> watcher!!.poll(now)
                 // No "Usage access": the best that can be known is whether
                 // Torus Gallery's own screen is showing.
                 now - ps.time < 3000 -> null
@@ -246,13 +294,14 @@ class SessionService : Service() {
                 if (nx != null && tracker.acceptNew) {
                     // Another session is waiting. Take only what was already saved
                     // when it was asked for; anything later belongs to that one.
-                    scanDirs(tracker, now, nx.snapshot)
+                    synchronized(looking) { scanDirs(tracker, now, nx.snapshot) }
                     tracker.acceptNew = false
                 } else {
                     // A shot taken just before closing can land a moment later.
                     if (tracker.acceptNew && now - endAt >= TAIL_MS) tracker.acceptNew = false
-                    scanDirs(tracker, now, null)
+                    synchronized(looking) { scanDirs(tracker, now, null) }
                 }
+                remember(tracker)
                 fileAll(tracker.ready(now), tracker, pairNames, counts)
                 worked += System.currentTimeMillis() - now
 
@@ -280,20 +329,45 @@ class SessionService : Service() {
             }
         }
         if (!announced) announce(tracker, counts)
-        Prefs.sessionEnded()
+        Prefs.sessionLeft(outstanding(tracker))
+        this.tracker = null
+    }
+
+    private var carried: List<Prefs.Shot> = emptyList()
+    private val unclean = ArrayList<String>()
+    private var written = ""
+
+    /** Everything not yet dealt with, this session's and any left over from before. */
+    private fun outstanding(tracker: SessionTracker): List<Prefs.Shot> {
+        val mine = tracker.all.filter { it.pending || it.gaveUp }.map { Prefs.Shot(it.dir, it.name, it.targetRel, it.size, it.mtime, tried = it.gaveUp) }
+        val keys = mine.mapTo(HashSet()) { it.dir + "/" + it.name }
+        return carried.filter { it.dir + "/" + it.name !in keys } + mine
+    }
+
+    /** Writes the list down when it has changed. */
+    private fun remember(tracker: SessionTracker, moving: Pair<Tracked, File>? = null) {
+        val list = outstanding(tracker).map { s ->
+            if (moving != null && s.dir == moving.first.dir && s.name == moving.first.name) Prefs.Shot(s.dir, s.name, s.target, s.size, s.mtime, moving.second.path) else s
+        }
+        val now = list.joinToString("|") { "${it.dir}/${it.name}>${it.target}>${it.moved}:${it.size}:${it.mtime}" }
+        if (now == written) return
+        written = now
+        Prefs.sessionShots(list)
     }
 
     private fun announce(tracker: SessionTracker, counts: Map<String, Int>) {
         val filed = counts.values.sum()
-        val failed = tracker.failed.size
+        // Files the camera never finished, or that would not move, are left where they are and said so.
+        val failed = tracker.failed.size + tracker.unfinished.size
         SessionBus.lastResult.value =
-            SessionResult(System.currentTimeMillis(), filed, failed, LinkedHashMap(counts))
+            SessionResult(System.currentTimeMillis(), filed, failed, LinkedHashMap(counts), unclean.toList())
+        if (unclean.isNotEmpty()) Prefs.unclean = Prefs.unclean + unclean
         SessionBus.state.value = SessionUi()
-        Prefs.sessionEnded()
+        Prefs.sessionLeft(outstanding(tracker))
         Prefs.bump()
         notify(finishingNotification(0))
         val nm = getSystemService(NotificationManager::class.java)
-        if (filed > 0 || failed > 0) nm?.notify(SUMMARY_ID, summaryNotification(filed, failed, counts))
+        if (filed > 0 || failed > 0) nm?.notify(SUMMARY_ID, summaryNotification(filed, failed, counts, unclean.size))
         Library.refresh(this)
     }
 
@@ -322,8 +396,23 @@ class SessionService : Service() {
             tracker.observe(path, names, { n ->
                 val f = File(d, n)
                 if (f.isFile) FileStat(f.length(), f.lastModified()) else null
-            }, now, target)
+            }, now, target) { name, mtime ->
+                val taken = takenAt(name, mtime)
+                // The last album chosen before the shot was taken. Anything that cannot be told apart goes by when it was seen.
+                switches.lastOrNull { it.first <= taken }?.second ?: target
+            }
         }
+    }
+
+    /** When a shot was taken, from the date in its name (to the end of that second) or, failing that, its file date. */
+    private fun takenAt(name: String, mtime: Long): Long = try {
+        val stamp = Naming.stampFrom(name, -1L)
+        val none = Naming.stampFrom("", -1L)
+        val t = if (stamp == none) null else java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.UK).parse(stamp)?.time
+        // A name that does not fit the file's own date (a copy, or an odd clock) is not trusted.
+        if (t == null || kotlin.math.abs(mtime - t) > 6 * 60 * 60 * 1000L) mtime else minOf(t + 999, maxOf(mtime, t))
+    } catch (_: Exception) {
+        mtime
     }
 
     private fun fileAll(
@@ -334,6 +423,7 @@ class SessionService : Service() {
     ) {
         if (ready.isEmpty()) return
         for (t in ready) fileOne(t, tracker, pairNames, counts)
+        remember(tracker)
         Prefs.bump()
     }
 
@@ -353,47 +443,67 @@ class SessionService : Service() {
         // Shooting into the Camera album itself: nothing to move, but the shot
         // is still stamped and cleaned where it sits if those switches are on.
         if (t.targetRel == t.dir) {
-            finish(src, t.targetRel)
+            finish(src, t.targetRel, stampToo = first)
             tracker.markDoneInPlace(t, FileStat(src.length(), src.lastModified()))
             if (first) counts[t.targetRel] = (counts[t.targetRel] ?: 0) + 1
             return
         }
 
-        val earlier = t.filedAs
-        val dest: File
-        if (earlier != null) {
-            // The camera saved its finished version under the same name:
-            // it replaces the one filed a moment ago.
-            dest = File(earlier)
-            if (dest.exists()) dest.delete()
-        } else {
-            dest = Store.filedDest(t.dir, t.name, t.mtime, t.targetRel, pairNames)
+        val earlier = t.filedAs?.let { File(it) }?.takeIf { it.exists() }
+        val id = shotId(src)
+        // The camera's finished version of the shot filed a moment ago takes its place, but only when both say they were taken
+        // at the same moment. Anything else under the same name is another photo, and is filed beside it.
+        val rewrite = earlier != null && id != null && id == t.shotId
+        if (rewrite) {
+            val dest = earlier!!
+            val tmp = File(dest.parentFile, Store.tempName(dest.name))
+            val ok = Store.moveFile(src, tmp) && (Store.swapIn(tmp, dest) || run { Store.moveFile(tmp, src); false })
+            if (ok) {
+                tracker.markFiled(t, dest.absolutePath)
+                finish(dest, t.targetRel)
+                Store.scan(this, listOf(src, dest))
+            } else tracker.markFailed(t)
+            return
         }
 
+        val dest = Store.filedDest(t.dir, t.name, t.mtime, t.targetRel, pairNames)
+        remember(tracker, t to dest)
         if (Store.moveFile(src, dest)) {
+            t.shotId = id
             tracker.markFiled(t, dest.absolutePath)
             finish(dest, t.targetRel)
             Store.scan(this, listOf(src, dest))
-            if (first) counts[t.targetRel] = (counts[t.targetRel] ?: 0) + 1
+            counts[t.targetRel] = (counts[t.targetRel] ?: 0) + 1
         } else {
             tracker.markFailed(t)
         }
     }
 
+    /** When and with what the camera says a photo was taken. Null when it does not say (videos, and photos with no date inside). */
+    private fun shotId(f: File): String? = try {
+        if (Naming.isVideo(f.name)) null else {
+            val e = androidx.exifinterface.media.ExifInterface(f)
+            e.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)?.let {
+                it + "|" + e.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_SUBSEC_TIME_ORIGINAL) + "|" +
+                    e.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL)
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     /**
      * What happens to a shot once it is where it belongs. The date and time
      * (and place) are printed on first, while the photo still knows them;
-     * then its hidden information is taken out, if that is switched on.
+     * then its hidden information is taken out, if that is switched on. One that
+     * could not be cleaned is remembered, so it is never passed off as clean.
      */
-    private fun finish(file: File, targetDir: String) {
-        AutoStamp.apply(this, file)
-        if (Prefs.cleansInto(targetDir)) {
-            try {
-                Work.inPlace(this, file)
-            } catch (_: Throwable) {
-            }
-        }
+    private fun finish(file: File, targetDir: String, stampToo: Boolean = true) {
+        if (stampToo && AutoStamp.apply(this, file) == AutoStamp.Result.FAILED) unstamped++
+        if (!Store.cleaned(this, file, targetDir)) { if (file.path !in unclean) unclean.add(file.path) } else unclean.remove(file.path)
     }
+
+    private var unstamped = 0
 
     // ---------------------------------------------------------- notifications
 
@@ -457,7 +567,7 @@ class SessionService : Service() {
             .build()
     }
 
-    private fun summaryNotification(filed: Int, failed: Int, counts: Map<String, Int>): Notification {
+    private fun summaryNotification(filed: Int, failed: Int, counts: Map<String, Int>, unclean: Int): Notification {
         val first = counts.keys.firstOrNull() ?: ""
         val open = PendingIntent.getActivity(
             this, 3,
@@ -477,9 +587,15 @@ class SessionService : Service() {
             .setContentTitle(title)
             .setAutoCancel(true)
             .setContentIntent(open)
-        if (failed > 0) {
-            val msg = (if (failed == 1) "1 shot" else "$failed shots") +
-                " could not be moved and ${if (failed == 1) "is" else "are"} still in the Camera album."
+        val lines = ArrayList<String>()
+        if (failed > 0) lines += (if (failed == 1) "1 shot" else "$failed shots") +
+            " could not be moved and ${if (failed == 1) "is" else "are"} still in the Camera album. Open Torus Gallery to try again."
+        if (unclean > 0) lines += (if (unclean == 1) "1 shot still holds" else "$unclean shots still hold") +
+            " hidden details that could not be taken out (a RAW file, say). Open Torus Gallery to see ${if (unclean == 1) "it" else "them"}."
+        if (unstamped > 0) lines += (if (unstamped == 1) "1 shot" else "$unstamped shots") + " could not have the date printed on."
+        unstamped = 0
+        if (lines.isNotEmpty()) {
+            val msg = lines.joinToString(" ")
             b.setContentText(msg).setStyle(NotificationCompat.BigTextStyle().bigText(msg))
         } else {
             b.setContentText("Tap to open the album.")
@@ -539,8 +655,9 @@ class SessionService : Service() {
             )
         }
 
-        fun stop(ctx: Context) {
-            if (!SessionBus.state.value.active) return
+        /** [justAsked]: the start was only a moment ago, so the session may not be showing as running yet. */
+        fun stop(ctx: Context, justAsked: Boolean = false) {
+            if (!justAsked && !SessionBus.state.value.active) return
             try {
                 ctx.startService(Intent(ctx, SessionService::class.java).setAction(ACTION_STOP))
             } catch (_: Exception) {

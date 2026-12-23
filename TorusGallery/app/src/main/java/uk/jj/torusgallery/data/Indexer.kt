@@ -45,6 +45,8 @@ object Indexer {
     var done by mutableIntStateOf(0); private set
     var total by mutableIntStateOf(0); private set
     var running by mutableStateOf(false); private set
+    /** Goes up each time something new has been learnt or forgotten, for screens that list photos by what is in them. */
+    var rev by mutableIntStateOf(0); private set
 
     /** False while Torus Gallery is not on screen; the work waits rather than run the battery down. */
     @Volatile var onScreen = true
@@ -54,6 +56,20 @@ object Indexer {
 
     /** Set when the reader keeps failing, so the pass carries on with fingerprints only. */
     @Volatile private var readerBroken = false
+    @Volatile private var brokenAt = 0L
+    private const val REST_MS = 10 * 60 * 1000L
+
+    /** A reader that kept failing is given a rest, then a fresh start: it may only have been short of memory. */
+    private fun reviveReader() {
+        if (!readerBroken || android.os.SystemClock.elapsedRealtime() - brokenAt < REST_MS) return
+        if (reader is MlReader) reader = null
+        readerBroken = false
+    }
+
+    private fun readerFailed() {
+        readerBroken = true
+        brokenAt = android.os.SystemClock.elapsedRealtime()
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
@@ -64,10 +80,15 @@ object Indexer {
 
     private suspend fun ensureLoaded(ctx: Context) {
         if (loaded) return
-        val all = withContext(Dispatchers.IO) { Db.get(ctx).seen() }
+        val all = withContext(Dispatchers.IO) {
+            // Off, and yet something is still written down (the phone stopped before it was cleared): cleared now.
+            if (!Prefs.searchInside) try { Db.get(ctx).clearSeenText() } catch (_: android.database.SQLException) {}
+            Db.get(ctx).seen()
+        }
         withContext(Dispatchers.Main) {
             if (!loaded) {
                 seen.putAll(all)
+                rev++
                 loaded = true
             }
         }
@@ -86,11 +107,13 @@ object Indexer {
 
     /** The words and things in a photo, lower-case, for searching. */
     fun extra(m: MediaItem): String {
+        if (!Prefs.searchInside) return ""
         val v = of(m) ?: return ""
         return if (v.labels.isEmpty()) v.text else v.text + "\n" + v.labels
     }
 
     fun hasLabel(m: MediaItem, label: String): Boolean {
+        if (!Prefs.searchInside) return false
         val v = of(m) ?: return false
         return v.labels.split(',').any { it == label }
     }
@@ -102,6 +125,7 @@ object Indexer {
         job?.cancel()
         job = scope.launch {
             ensureLoaded(app)
+            reviveReader()
             val snapshot = withContext(Dispatchers.Main) { HashMap(seen) }
             val pool = items.filter { wanted(it) }
             val todo = pool.filter { !fresh(snapshot[it.path], it, wantText && !readerBroken) }
@@ -114,19 +138,24 @@ object Indexer {
             val batch = HashMap<String, Seen>()
             var last = System.currentTimeMillis()
             var failures = 0
+            var stuck = false
             suspend fun flush() {
                 if (batch.isEmpty()) return
-                val copy = HashMap(batch)
+                // Switched off while this was running: what was read is not kept.
+                val copy = HashMap(if (Prefs.searchInside) batch else batch.mapValues { (_, v) -> Seen(v.size, v.mtime, "", "", v.hash, v.sharpness, 0) })
                 batch.clear()
-                Db.get(app).saveSeen(copy)
+                try { Db.get(app).saveSeen(copy) } catch (e: android.database.SQLException) { stuck = true }
                 withContext(Dispatchers.Main) {
                     seen.putAll(copy)
+                    rev++
                     done = (done + copy.size).coerceAtMost(total)
                 }
             }
             try {
                 for (m in todo) {
                     ensureActive()
+                    // The phone cannot save any more (full, most likely): stop here and try again another time.
+                    if (stuck) break
                     while (!onScreen) delay(1000)
                     val r = if (wantText && !readerBroken) readerFor(app) else null
                     val one = look(m, r)
@@ -134,7 +163,7 @@ object Indexer {
                         batch[m.path] = one
                         if (r != null) {
                             if (one.read) failures = 0
-                            else if (++failures >= 5) readerBroken = true
+                            else if (++failures >= 5) readerFailed()
                         }
                     } else {
                         // Could not be opened as a picture: remember that, so it is not tried again and again.
@@ -160,7 +189,7 @@ object Indexer {
         return try {
             MlReader(ctx).also { reader = it }
         } catch (e: Throwable) {
-            readerBroken = true
+            readerFailed()
             null
         }
     }
@@ -236,11 +265,15 @@ object Indexer {
     /** "Search inside photos" was switched off: the words and things found so far are thrown away. */
     fun forgetText(ctx: Context) {
         val app = ctx.applicationContext
-        job?.cancel()
+        val running = job
         scope.launch {
-            Db.get(app).clearSeenText()
+            // The reader is let finish first, or the last of what it read could be written back afterwards.
+            running?.cancel()
+            running?.join()
+            try { Db.get(app).clearSeenText() } catch (_: android.database.SQLException) {}
             withContext(Dispatchers.Main) {
                 for ((p, v) in seen.toMap()) seen[p] = Seen(v.size, v.mtime, "", "", v.hash, v.sharpness, 0)
+                rev++
             }
         }
     }
@@ -251,9 +284,10 @@ object Indexer {
         post {
             val v = seen[path] ?: return@post
             if (v.size != oldSize) return@post
-            val moved = Seen(newSize, v.mtime, v.text, v.labels, v.hash, v.sharpness, v.flags)
+            val on = Prefs.searchInside
+            val moved = Seen(newSize, v.mtime, if (on) v.text else "", if (on) v.labels else "", v.hash, v.sharpness, if (on) v.flags else 0)
             seen[path] = moved
-            scope.launch { Db.get(app).saveSeen(mapOf(path to moved)) }
+            scope.launch { try { Db.get(app).saveSeen(mapOf(path to moved)) } catch (_: android.database.SQLException) {} }
         }
     }
 

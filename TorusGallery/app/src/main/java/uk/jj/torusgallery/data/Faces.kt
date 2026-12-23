@@ -61,6 +61,10 @@ object Faces {
     var embedderFactory: (Context) -> FaceEmbedder? = { ctx -> try { OnnxEmbedder(ctx) } catch (_: Throwable) { null } }
 
     private val busy = AtomicBoolean(false)
+    /** Changes when everything is forgotten: a run that began before then may not write another thing. */
+    @Volatile private var age = 0
+    private val writing = Any()
+
     @Volatile private var byPath: Map<String, List<Db.FaceRow>> = emptyMap()
     @Volatile private var namesById: Map<Long, String> = emptyMap()
     @Volatile var loaded = false
@@ -81,7 +85,7 @@ object Faces {
     private fun rebuild(db: Db) {
         val rows = db.faces()
         val people = db.people()
-        val scanned = db.scanned().size
+        val scanned = db.scanned().values.count { it >= 0 }
         val byPathNew = rows.groupBy { it.path }
         val members = rows.filter { it.person > 0 }.groupBy { it.person }
         val list = people.mapNotNull { p ->
@@ -98,6 +102,22 @@ object Faces {
             scannedCount = scanned
             tick++
         }
+    }
+
+    /**
+     * People as they may be shown: only by the photos that are on show. Someone found only in a hidden album or in the bin is
+     * not listed, and a hidden photo is never anyone's picture. Everything known is still kept for when those photos are back.
+     */
+    fun shown(visible: Set<String>, list: List<Person> = people): List<Person> {
+        val here = byPath
+        return list.mapNotNull { p ->
+            val paths = p.paths.filterTo(HashSet()) { it in visible }
+            if (paths.isEmpty()) return@mapNotNull null
+            if (p.coverPath in paths) return@mapNotNull Person(p.id, p.name, p.hidden, paths, p.coverPath, p.coverN)
+            val face = paths.flatMap { here[it].orEmpty() }.filter { it.person == p.id }
+                .maxByOrNull { it.w * it.h * (if (it.eyes < 0f) 0.5f else 0.5f + it.eyes) } ?: return@mapNotNull null
+            Person(p.id, p.name, p.hidden, paths, face.path, face.n)
+        }.sortedWith(compareBy<Person> { it.name.isBlank() }.thenByDescending { it.count })
     }
 
     fun person(id: Long): Person? = people.firstOrNull { it.id == id }
@@ -156,6 +176,9 @@ object Faces {
         var finder: FaceFinder? = null
         var embedder: FaceEmbedder? = null
         var looked = 0
+        val mine = age
+        // True while this run still counts: nothing has been forgotten since it began, and faces are still switched on.
+        fun current() = age == mine && Prefs.faces
         try {
             val seen = db.scanned()
             val todo = photos.filter { (f, mtime) -> seen[f.path] != mtime }
@@ -167,21 +190,36 @@ object Faces {
             // Sorting everyone again takes longer the more faces there are: it is done every 25 photos for the
             // first 200 (so people appear quickly), then at most every 45 seconds, so a big library is not slowed to a crawl.
             var lastSort = SystemClock.elapsedRealtime()
+            var failures = 0
             for ((i, item) in todo.withIndex()) {
-                if (stop()) break
+                if (stop() || !current()) break
                 val (f, mtime) = item
-                val rows = try { look(f, finder, embedder, centres) } catch (_: Throwable) { emptyList() }
-                db.saveFaces(f.path, mtime, rows)
+                // Null when it could not be looked at just now, which is not the same as having no faces in it.
+                val rows = try { look(f, finder, embedder, centres) } catch (_: Throwable) { null }
+                val saved = synchronized(writing) {
+                    if (!current()) return@synchronized false
+                    if (rows == null) {
+                        val tries = (seen[f.path]?.takeIf { it < 0 }?.let { -it.toInt() } ?: 0) + 1
+                        if (tries >= MAX_TRIES) db.faceGivenUp(f.path, mtime) else db.faceTries(f.path, tries)
+                    } else {
+                        val no = db.blockedIn(f.path)
+                        db.saveFaces(f.path, mtime, if (no.isEmpty()) rows else rows.map { r -> keepBlock(r, no) })
+                    }
+                    true
+                }
+                if (!saved) break
+                // Several in a row means the finder itself is in trouble (short of memory, say): the rest wait for the next run.
+                if (rows == null) { if (++failures >= 5) break } else failures = 0
                 looked++
                 post { done = i + 1 }
                 if (looked % 25 == 0 && (looked <= 200 || SystemClock.elapsedRealtime() - lastSort > 45_000L)) {
-                    groupLoose(db)
+                    synchronized(writing) { if (current()) groupLoose(db) }
                     centres = centres(db)
                     rebuild(db)
                     lastSort = SystemClock.elapsedRealtime()
                 }
             }
-            groupLoose(db)
+            synchronized(writing) { if (current()) groupLoose(db) }
             rebuild(db)
         } finally {
             try { finder?.close() } catch (_: Throwable) {}
@@ -192,12 +230,28 @@ object Faces {
         return looked
     }
 
+    private const val MAX_TRIES = 3
+
+    /** A face looked at again keeps what was said about it before: it is matched to the old one by where it is in the photo. */
+    private fun keepBlock(r: Db.FaceRow, no: List<Pair<FloatArray, Long>>): Db.FaceRow {
+        val hit = no.firstOrNull { (b, _) ->
+            val w = min(r.x + r.w, b[0] + b[2]) - max(r.x, b[0])
+            val h = min(r.y + r.h, b[1] + b[3]) - max(r.y, b[1])
+            w > 0 && h > 0 && w * h > 0.4f * min(r.w * r.h, b[2] * b[3])
+        } ?: return r
+        return Db.FaceRow(r.path, r.n, r.x, r.y, r.w, r.h, r.emb, r.eyes, r.smile, if (r.person == hit.second) 0L else r.person, hit.second, r.thumb)
+    }
+
     /** Each person's middle face, worked out from everyone already sorted. */
     private fun centres(db: Db): Map<Long, FloatArray> =
         db.faces().filter { it.person > 0 }.groupBy { it.person }.mapValues { (_, fs) -> FaceMath.centre(fs.map { it.emb }) }
 
-    private fun look(f: File, finder: FaceFinder, embedder: FaceEmbedder, centres: Map<Long, FloatArray>): List<Db.FaceRow> {
-        val bmp = decode(f) ?: return emptyList()
+    private fun look(f: File, finder: FaceFinder, embedder: FaceEmbedder, centres: Map<Long, FloatArray>): List<Db.FaceRow>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(f.path, bounds)
+        // Not a picture this phone can open: there is nothing in it to find, now or later.
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return if (f.canRead()) emptyList() else null
+        val bmp = decode(f) ?: return null
         try {
             val found = finder.find(bmp)
             val rows = ArrayList<Db.FaceRow>()
@@ -250,8 +304,11 @@ object Faces {
         val s = min(side.toInt(), min(bmp.width - l, bmp.height - t)).coerceAtLeast(1)
         val part = Bitmap.createBitmap(bmp, l, t, s, s)
         val small = Bitmap.createScaledBitmap(part, THUMB, THUMB, true)
+        // Squeezed first, let go of after. (When nothing needed cutting or shrinking these are one and the same picture.)
+        val bytes = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
+        if (small !== part && small !== bmp) small.recycle()
         if (part !== bmp) part.recycle()
-        ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray().also { small.recycle() }
+        bytes
     } catch (_: Throwable) {
         null
     }
@@ -288,14 +345,18 @@ object Faces {
         centres = centres(db)
         val named = db.people().associate { it.id to it.name }
         val ids = centres.keys.sorted()
+        // Who has been said not to be whom: a group holding a face taken out of someone is never put back with them.
+        val apart = HashSet<Pair<Long, Long>>()
+        for (r in db.faces()) if (r.blocked != 0L && r.person > 0) { apart.add(r.person to r.blocked); apart.add(r.blocked to r.person) }
         val gone = HashSet<Long>()
         for (a in ids) for (b in ids) {
-            if (a >= b || a in gone || b in gone) continue
+            if (a >= b || a in gone || b in gone || (a to b) in apart) continue
             if (named[a].orEmpty().isNotBlank() && named[b].orEmpty().isNotBlank()) continue
             if (FaceMath.likeness(centres[a]!!, centres[b]!!) >= FaceMath.MERGE) {
                 val (keep, drop) = if (named[b].orEmpty().isNotBlank()) b to a else a to b
                 db.movePeople(drop, keep)
                 gone.add(drop)
+                for (p in apart.filter { it.first == drop }) { apart.add(keep to p.second); apart.add(p.second to keep) }
             }
         }
         db.deletePeopleWithoutFaces()
@@ -343,7 +404,11 @@ object Faces {
 
     fun forgetAll(ctx: Context) {
         val db = Db.get(ctx)
-        db.forgetAllFaces()
+        // Whatever is looking for faces right now is cut off first, so it cannot write one back afterwards.
+        synchronized(writing) {
+            age++
+            db.forgetAllFaces()
+        }
         rebuild(db)
     }
 

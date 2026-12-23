@@ -35,7 +35,7 @@ object Cleanup {
     const val BIG_VIDEO = 50L * 1024 * 1024
     const val OLD_DAYS = 30
 
-    /** A fingerprint of a file's contents. Big files are sampled at both ends rather than read whole. */
+    /** A quick fingerprint of a file's contents. Big files are sampled in three places: enough to tell most apart, never enough to call them the same. */
     private fun digest(f: File): String? = try {
         val md = MessageDigest.getInstance("MD5")
         val len = f.length()
@@ -63,12 +63,34 @@ object Cleanup {
         null
     }
 
+    /** A fingerprint of every byte. Null when the file cannot be read to its end, or changes while it is being read. */
+    private fun whole(f: File): String? = try {
+        val md = MessageDigest.getInstance("SHA-256")
+        val len = f.length()
+        val time = f.lastModified()
+        var read = 0L
+        f.inputStream().use { inp ->
+            val buf = ByteArray(1 shl 18)
+            while (true) {
+                val n = inp.read(buf)
+                if (n < 0) break
+                if (Thread.interrupted()) return null
+                md.update(buf, 0, n)
+                read += n
+            }
+        }
+        if (read != len || f.length() != len || f.lastModified() != time) null else md.digest().joinToString("") { "%02x".format(it) }
+    } catch (e: Exception) {
+        null
+    }
+
     /** Files with exactly the same contents. Only files of the same size are ever compared. */
     fun duplicates(list: List<MediaItem>): Found {
         val groups = ArrayList<Group>()
         for (same in list.groupBy { it.size }.values) {
             if (same.size < 2) continue
-            val byHash = same.groupBy { digest(it.file) }
+            val byHash = same.groupBy { digest(it.file) }.filter { it.key != null && it.value.size > 1 }.values
+                .flatMap { alike -> alike.groupBy { whole(it.file) }.entries }
             for ((hash, twins) in byHash) {
                 if (hash == null || twins.size < 2) continue
                 // The oldest copy is the one kept; a copy in the Camera album wins a tie.
@@ -95,6 +117,10 @@ object Cleanup {
         val groups = Look.similar(shots).map { ids -> Group(best(ids.mapNotNull { by[it] })) }.filter { it.items.size > 1 }.sortedByDescending { it.items.first().time }
         return Found(Kind.SIMILAR, groups, emptyList())
     }
+
+    /** The best of a burst, or null until every one of them has been measured: with one missing there is nothing fair to go by. */
+    fun bestOf(items: List<MediaItem>): MediaItem? =
+        if (items.any { (Indexer.of(it)?.sharpness ?: -1f) < 0f }) null else best(items).firstOrNull()
 
     /** A set of look-alikes, best first. */
     internal fun best(items: List<MediaItem>): List<MediaItem> {

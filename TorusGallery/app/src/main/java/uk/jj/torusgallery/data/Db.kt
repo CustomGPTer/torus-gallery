@@ -60,7 +60,7 @@ class Spot(val size: Long, val mtime: Long, val lat: Double, val lon: Double) {
 }
 
 /** Small database: the 30-day bin, favourites, tags and notes, and what each photo was found to hold. */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery.db", null, 4) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery.db", null, 5) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -134,6 +134,31 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
     }
 
     /** Saves what one photo held: its faces replace any found there before. */
+    /** A photo that could not be looked at: how many times it has been tried (kept as a minus number where its date would go), what was known before staying put. */
+    fun faceTries(path: String, tries: Int) {
+        val cv = ContentValues()
+        cv.put("path", path); cv.put("mtime", -tries.toLong()); cv.put("count", 0)
+        writableDatabase.insertWithOnConflict("facescan", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** Tried enough: left alone until the photo itself changes. */
+    fun faceGivenUp(path: String, mtime: Long) {
+        val cv = ContentValues()
+        cv.put("path", path); cv.put("mtime", mtime); cv.put("count", 0)
+        writableDatabase.insertWithOnConflict("facescan", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** Which faces in a photo have been said not to be someone: where each is, and who. */
+    fun blockedIn(path: String): List<Pair<FloatArray, Long>> {
+        val out = ArrayList<Pair<FloatArray, Long>>()
+        readableDatabase.rawQuery("SELECT x, y, w, h, blocked FROM faces WHERE path = ? AND blocked <> 0", arrayOf(path)).use { c ->
+            while (c.moveToNext()) out.add(floatArrayOf(c.getFloat(0), c.getFloat(1), c.getFloat(2), c.getFloat(3)) to c.getLong(4))
+        }
+        return out
+    }
+
+    fun forgetSpot(path: String) { writableDatabase.delete("spots", "path = ?", arrayOf(path)) }
+
     fun saveFaces(path: String, mtime: Long, rows: List<FaceRow>) {
         val db = writableDatabase
         db.beginTransaction()
@@ -166,8 +191,17 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
     }
 
     fun movePeople(from: Long, to: Long) {
-        writableDatabase.execSQL("UPDATE faces SET person = ? WHERE person = ?", arrayOf<Any>(to, from))
-        writableDatabase.delete("people", "id = ?", arrayOf(from.toString()))
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE faces SET person = ? WHERE person = ?", arrayOf<Any>(to, from))
+            // "Not this person" said about one of them now holds for the two as one.
+            db.execSQL("UPDATE faces SET blocked = ? WHERE blocked = ? AND person <> ?", arrayOf<Any>(to, from, to))
+            db.delete("people", "id = ?", arrayOf(from.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun people(): List<PersonRow> {
@@ -263,18 +297,33 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
         if (oldVersion < 2) createV2(db)
         if (oldVersion < 3) createV3(db)
         if (oldVersion < 4) createV4(db)
+        // The look inside a file is stricter now (satellite times, comments, previews), so what older versions made of each is thrown away and done again.
+        if (oldVersion < 5) db.execSQL("DELETE FROM verdicts")
     }
 
     // ---------- Tags, notes and stars ----------
 
     fun metas(): Map<String, PhotoMeta> {
         val out = HashMap<String, PhotoMeta>()
-        readableDatabase.rawQuery("SELECT path, tags, note, rating FROM meta", null).use { c ->
+        readableDatabase.rawQuery("SELECT path, tags, note, rating FROM meta WHERE rating >= 0", null).use { c ->
             while (c.moveToNext()) {
                 val tags = c.getString(1).split('\n').filter { it.isNotEmpty() }
                 out[c.getString(0)] = PhotoMeta(tags, c.getString(2), c.getInt(3))
             }
         }
+        return out
+    }
+
+    /** A row that says "taken off on purpose": a rating below nothing, which no real one has. */
+    fun setMetaCleared(path: String) {
+        val cv = ContentValues()
+        cv.put("path", path); cv.put("tags", ""); cv.put("note", ""); cv.put("rating", -1)
+        writableDatabase.insertWithOnConflict("meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun clearedMetas(): List<String> {
+        val out = ArrayList<String>()
+        readableDatabase.rawQuery("SELECT path FROM meta WHERE rating < 0", null).use { c -> while (c.moveToNext()) out.add(c.getString(0)) }
         return out
     }
 
@@ -406,6 +455,11 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
     // ---------- Keeping up with files that move ----------
 
     /** A photo was moved or renamed: what is known about it follows it. */
+    /** Whether anything at all is written down about this path. */
+    fun knows(path: String): Boolean = TABLES.any { t ->
+        readableDatabase.rawQuery("SELECT 1 FROM $t WHERE path = ? LIMIT 1", arrayOf(path)).use { it.moveToFirst() }
+    }
+
     fun pathChanged(old: String, new: String) {
         if (old == new) return
         val db = writableDatabase
@@ -415,6 +469,11 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
                 db.delete(table, "path = ?", arrayOf(new))
                 db.execSQL("UPDATE $table SET path = ? WHERE path = ?", arrayOf(new, old))
             }
+            // A person's chosen picture is written as "path#number": it follows too. (length() in the database counts an emoji as one, unlike Kotlin.)
+            db.execSQL(
+                "UPDATE people SET cover = ?1 || substr(cover, length(?2) + 1) WHERE substr(cover, 1, length(?2) + 1) = ?2 || '#' AND instr(substr(cover, length(?2) + 2), '/') = 0",
+                arrayOf(new, old),
+            )
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -429,16 +488,12 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
         val to = "$newDir/"
         db.beginTransaction()
         try {
+            // Lengths are measured by the database itself: it counts an emoji as one letter where Kotlin counts two.
             for (table in TABLES) {
-                db.execSQL(
-                    "UPDATE OR REPLACE $table SET path = ? || substr(path, ?) WHERE substr(path, 1, ?) = ?",
-                    arrayOf<Any>(to, from.length + 1, from.length, from),
-                )
+                db.execSQL("UPDATE OR REPLACE $table SET path = ?1 || substr(path, length(?2) + 1) WHERE substr(path, 1, length(?2)) = ?2", arrayOf(to, from))
             }
-            db.execSQL(
-                "UPDATE bin SET original_path = ? || substr(original_path, ?) WHERE substr(original_path, 1, ?) = ?",
-                arrayOf<Any>(to, from.length + 1, from.length, from),
-            )
+            db.execSQL("UPDATE bin SET original_path = ?1 || substr(original_path, length(?2) + 1) WHERE substr(original_path, 1, length(?2)) = ?2", arrayOf(to, from))
+            db.execSQL("UPDATE people SET cover = ?1 || substr(cover, length(?2) + 1) WHERE substr(cover, 1, length(?2)) = ?2", arrayOf(to, from))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -466,6 +521,9 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "torusgallery
         }
         return out
     }
+
+    fun binHas(binPath: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM bin WHERE bin_path = ?", arrayOf(binPath)).use { it.moveToFirst() }
 
     fun binRemove(id: Long) {
         writableDatabase.delete("bin", "id = ?", arrayOf(id.toString()))

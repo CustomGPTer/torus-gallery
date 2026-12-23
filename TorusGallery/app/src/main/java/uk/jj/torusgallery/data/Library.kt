@@ -140,12 +140,16 @@ object OnThisDay {
 object Favs {
     private val set = mutableStateMapOf<String, Boolean>()
     @Volatile private var loaded = false
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** One at a time, in the order they were asked for: the last choice is the one that is kept. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private val unsaved = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var app: Context? = null
 
     fun load(ctx: Context) {
         if (loaded) return
         loaded = true
         val app = ctx.applicationContext
+        this.app = app
         scope.launch {
             val all = Db.get(app).favs()
             withContext(Dispatchers.Main) { for (p in all) set[p] = true }
@@ -162,11 +166,28 @@ object Favs {
         for (p in paths) if (on) set[p] = true else set.remove(p)
         val app = ctx.applicationContext
         val copy = paths.toList()
-        scope.launch { val db = Db.get(app); for (p in copy) db.setFav(p, on) }
+        unsaved.incrementAndGet()
+        scope.launch {
+            val failed = ArrayList<String>()
+            unsaved.decrementAndGet()
+            for (p in copy) try { Db.get(app).setFav(p, on) } catch (_: android.database.SQLException) { failed.add(p) }
+            if (failed.isEmpty()) return@launch
+            // Not saved, so not shown as if it were.
+            withContext(Dispatchers.Main) {
+                for (p in failed) if (on) set.remove(p) else set[p] = true
+                android.widget.Toast.makeText(app, "The phone could not save that. It may be out of space.", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     fun moved(old: String, new: String) {
-        if (set.remove(old) != null) set[new] = true
+        val was = set.remove(old) != null
+        if (was) set[new] = true
+        // A choice still waiting to be saved was made under the old name: put right once it has been.
+        val ctx = app
+        if (unsaved.get() > 0 && ctx != null) scope.launch {
+            try { Db.get(ctx).setFav(old, false); Db.get(ctx).setFav(new, was) } catch (_: android.database.SQLException) {}
+        }
     }
 
     fun forget(paths: Collection<String>) {
@@ -211,6 +232,9 @@ object Library {
     /** False until the first read of the phone's index has finished. */
     var loaded by mutableStateOf(false); private set
 
+    /** True when the phone's list of photos could not be read the last time it was asked for. What was there before stays on screen. */
+    var trouble by mutableStateOf(false); private set
+
     private var raw: List<MediaItem> = emptyList()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
@@ -243,12 +267,23 @@ object Library {
         job?.cancel()
         job = scope.launch {
             if (!quick) delay(350)
-            val list = try { query(app) } catch (e: Exception) { null } ?: return@launch
+            var list: List<MediaItem>? = null
+            // The phone's list can be busy for a moment (a card being put in, a big rescan): it is asked three times before giving up.
+            for (turn in 0 until 3) {
+                list = try { query(app) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
+                if (list != null) break
+                delay(1500L * (turn + 1))
+            }
+            if (list == null) {
+                withContext(Dispatchers.Main) { trouble = true }
+                return@launch
+            }
             val merged = overlay(list)
             withContext(Dispatchers.Main) {
                 raw = merged
                 refilter()
                 loaded = true
+                trouble = false
             }
         }
     }
@@ -266,6 +301,12 @@ object Library {
         }
         all = list
         albums = buildAlbums(list)
+    }
+
+    /** Whether a photo may be shown anywhere outside the lists too (on a widget, say): not one in a hidden folder, the bin or a junk folder. */
+    fun mayShow(path: String): Boolean {
+        val dir = path.substringBeforeLast('/')
+        return !Naming.isInside(dir, Store.homeDir.path) && Prefs.excluded.none { Naming.isInside(dir, it) } && (Prefs.showJunk || !Junk.isJunk(path))
     }
 
     /** Takes files off the screen now, before the phone's index has caught up. */
@@ -352,7 +393,7 @@ object Library {
         val where = MediaStore.Files.FileColumns.MEDIA_TYPE + " IN (" +
             MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + "," + MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")"
         val names = HashMap<String, String>()
-        ctx.contentResolver.query(uri, cols, where, null, null)?.use { c ->
+        (ctx.contentResolver.query(uri, cols, where, null, null) ?: throw java.io.IOException("No answer from the phone's index")).use { c ->
             while (c.moveToNext()) {
                 val path = c.getString(0) ?: continue
                 val slash = path.lastIndexOf('/')
@@ -404,6 +445,7 @@ object Library {
         }
         // Albums made in Torus Gallery that have nothing in them yet.
         for (dir in Prefs.created) {
+            if (Prefs.excluded.any { Naming.isInside(dir, it) }) continue
             if (!by.containsKey(dir) && File(dir).isDirectory) out.add(Album(dir, Naming.leaf(dir), 0, 0, null, 0L, 0L))
         }
         return out
@@ -452,8 +494,10 @@ object Library {
     }
 
     private fun search(list: List<MediaItem>, q: Source.Search): List<MediaItem> {
-        val words = Find.words(q.text)
-        if (words.isEmpty() && q.filters.isEmpty()) return emptyList()
+        val typedWords = Find.words(q.text)
+        if (typedWords.isEmpty() && q.filters.isEmpty()) return emptyList()
+        // "#garden" is the tag garden, the way tags are shown. (A file really named with a # is still found by it.)
+        val (hashed, words) = typedWords.partition { it.length > 1 && it.startsWith("#") }
         val zone = TimeZone.getDefault()
         val f = q.filters
         val policy = Prefs.policy
@@ -462,12 +506,17 @@ object Library {
             if (Filter.VIDEOS in f && !m.isVideo) return@filter false
             if (Filter.FAVOURITES in f && !Favs.isFav(m.path)) return@filter false
             if (Filter.SCREENSHOTS in f && !Smart.SCREENSHOTS.test(m, 0)) return@filter false
-            if (Filter.TAGGED in f && Meta.of(m.path).isEmpty) return@filter false
+            if (Filter.TAGGED in f && Meta.of(m.path).tags.isEmpty()) return@filter false
             if (Filter.GIFS in f && !Naming.isGif(m.name)) return@filter false
             if (Filter.RAW in f && !Naming.isRaw(m.name)) return@filter false
             if (Filter.LOCATED in f && (Scanner.catsOf(m) and Cat.LOCATION) == 0) return@filter false
             if (Filter.SAFE in f && Scanner.isSafe(m, policy) != true) return@filter false
             if (Filter.NOT_SAFE in f && Scanner.isSafe(m, policy) != false) return@filter false
+            if (hashed.isNotEmpty()) {
+                val tags = Meta.of(m.path).tags
+                val name = m.name.lowercase(java.util.Locale.ROOT)
+                if (!hashed.all { h -> val t = h.trimStart('#'); (t.isNotEmpty() && tags.any { it.lowercase(java.util.Locale.ROOT).contains(t) }) || name.contains(h) }) return@filter false
+            }
             if (words.isEmpty()) return@filter true
             // What was typed about the photo, and what was seen in it.
             val typed = Meta.extra(m.path)

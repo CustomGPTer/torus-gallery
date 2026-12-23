@@ -80,10 +80,13 @@ fun TrimScreen(path: String, nav: Nav) {
     var playing by remember { mutableStateOf(false) }
     var ratio by remember { mutableFloatStateOf(0f) }
     var firstFrame by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
 
     val player = remember(path) {
         ExoPlayer.Builder(ctx).build().apply {
             setMediaItem(ExoItem.fromUri(Uri.fromFile(file)))
+            // Makes way for a call or another player, as any player should.
+            setAudioAttributes(androidx.media3.common.AudioAttributes.Builder().setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             playWhenReady = false
             prepare()
         }
@@ -98,6 +101,10 @@ fun TrimScreen(path: String, nav: Nav) {
                 firstFrame = true
             }
 
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                failed = true
+            }
+
             override fun onVideoSizeChanged(size: VideoSize) {
                 if (size.width > 0 && size.height > 0) ratio = size.width * size.pixelWidthHeightRatio / size.height
             }
@@ -108,12 +115,18 @@ fun TrimScreen(path: String, nav: Nav) {
             player.release()
         }
     }
-    LaunchedEffect(player) {
-        while (isActive) {
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(owner, player) {
+        val o = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) player.pause() }
+        owner.lifecycle.addObserver(o)
+        onDispose { owner.lifecycle.removeObserver(o) }
+    }
+    LaunchedEffect(player, failed) {
+        while (isActive && !failed) {
             val d = player.duration
             if (d > 0) duration = d
             // Playing stops at the end of the part being kept.
-            if (duration > 0 && player.isPlaying && player.currentPosition >= (to * duration).toLong()) {
+            if (duration > 0 && player.isPlaying && player.currentPosition >= (if (to >= 1f) duration else (to * duration).toLong())) {
                 player.pause()
                 player.seekTo((from * duration).toLong())
             }
@@ -122,20 +135,25 @@ fun TrimScreen(path: String, nav: Nav) {
     }
     LaunchedEffect(mute) { player.volume = if (mute) 0f else 1f }
 
-    val startMs = (from * duration).toLong()
-    val endMs = (to * duration).toLong()
-    val changed = from > 0.001f || to < 0.999f || mute
+    // One pair of times for what is shown, what is played and what is saved.
+    val startMs = if (from <= 0f) 0L else (from * duration).toLong()
+    val endMs = if (to >= 1f) duration else (to * duration).toLong()
+    val changed = startMs > 0 || endMs < duration || mute
+    val begins by androidx.compose.runtime.produceState(0L, startMs) {
+        delay(150)
+        value = withContext(Dispatchers.IO) { VideoEdit.realStart(file, startMs) }
+    }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
         Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { nav.back() }) { Icon(Icons.Rounded.Close, "Close", tint = Color.White) }
             Text("Trim video", color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             Button(
-                enabled = changed && duration > 0,
+                enabled = changed && duration > 0 && !failed,
                 onClick = {
                     player.pause()
-                    val a = if (from > 0.001f) startMs else 0L
-                    val b = if (to < 0.999f) endMs else 0L
+                    val a = startMs
+                    val b = if (endMs < duration) endMs else 0L
                     val silent = mute
                     ops.work("Saving the video…") {
                         val out = VideoEdit.cut(file, a, b, silent)
@@ -160,6 +178,17 @@ fun TrimScreen(path: String, nav: Nav) {
                 onRelease = { player.clearVideoSurfaceView(it) },
                 modifier = Modifier.fillMaxSize().wrapContentSize().then(if (ratio > 0f) Modifier.aspectRatio(ratio) else Modifier.fillMaxSize()),
             )
+            if (failed) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.background(Color.Black.copy(alpha = 0.7f), CircleShape).padding(32.dp)) {
+                    Text("This video could not be opened, so it cannot be cut here. It has not been changed.", color = Color.White)
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        androidx.compose.material3.OutlinedButton(onClick = { failed = false; player.prepare() }) { Text("Try again") }
+                        androidx.compose.material3.OutlinedButton(onClick = { nav.back() }) { Text("Back") }
+                    }
+                }
+                return@Box
+            }
             if (!firstFrame) AsyncImage(model = file, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
             IconButton(
                 onClick = {
@@ -181,6 +210,7 @@ fun TrimScreen(path: String, nav: Nav) {
                 Text("End " + Timeline.duration(endMs), color = Color.White, style = MaterialTheme.typography.labelLarge)
             }
             RangeSlider(
+                enabled = duration > 0 && !failed,
                 value = from..to,
                 onValueChange = { r ->
                     val a = r.start.coerceIn(0f, 1f)
@@ -202,8 +232,8 @@ fun TrimScreen(path: String, nav: Nav) {
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "Saved as a new video at full quality; the original is not changed. A video can only be cut at certain " +
-                    "points, so the start may land up to a second or two earlier than you set it.",
+                "Saved as a new video at full quality; the original is not changed. A video can only be cut at certain points" +
+                    (if (startMs - begins > 40) ", so this one will really start ${String.format(java.util.Locale.UK, "%.1f", (startMs - begins) / 1000.0)} seconds earlier than you set it." else "."),
                 color = Color.White.copy(alpha = 0.7f),
                 style = MaterialTheme.typography.bodySmall,
             )

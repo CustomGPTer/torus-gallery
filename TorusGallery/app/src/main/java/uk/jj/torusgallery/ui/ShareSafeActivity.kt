@@ -28,7 +28,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.lifecycleScope
+import androidx.activity.viewModels
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,29 +45,65 @@ import java.io.File
  * changed, and nothing is added to the gallery.
  */
 class ShareSafeActivity : ComponentActivity() {
-    private var status by mutableStateOf("Making safe…")
-    private var started = false
+    /** The work outlives the screen: turning the phone round neither stops it nor starts it again. */
+    class Job(app: android.app.Application) : androidx.lifecycle.AndroidViewModel(app) {
+        var status by mutableStateOf("Making safe…")
+        /** Set once it is all done: the clean copies, and how many could not be made. */
+        var result by mutableStateOf<Pair<List<File>, Int>?>(null)
+        private var started = false
+
+        fun start(uris: List<Uri>) {
+            if (started) return
+            started = true
+            val app = getApplication<android.app.Application>()
+            viewModelScope.launch {
+                val ready = ArrayList<File>()
+                var skipped = 0
+                withContext(Dispatchers.IO) {
+                    Store.purgeScratch(app)
+                    for ((n, uri) in uris.withIndex()) {
+                        if (uris.size > 1) status = "Making safe… ${n + 1} of ${uris.size}"
+                        val out = try { Work.forSharing(app, uri) } catch (e: Throwable) { null }
+                        // Only a copy that really is safe is passed on.
+                        if (out?.file != null && out.safe) ready.add(out.file) else {
+                            out?.file?.delete()
+                            skipped++
+                        }
+                    }
+                }
+                result = ready to skipped
+            }
+        }
+    }
+
+    private val job: Job by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
         setContent {
             GalleryTheme {
+                val done = job.result
+                androidx.compose.runtime.LaunchedEffect(done) { if (done != null && !isFinishing) handOver(done.first, done.second) }
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)), contentAlignment = Alignment.Center) {
                     Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         Row(Modifier.padding(horizontal = 24.dp, vertical = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(24.dp))
                             Spacer(Modifier.width(16.dp))
-                            Text(status, color = MaterialTheme.colorScheme.onSurface)
+                            Text(job.status, color = MaterialTheme.colorScheme.onSurface)
                         }
                     }
                 }
             }
         }
-        if (savedInstanceState == null && !started) {
-            started = true
-            run(incoming(intent))
+        // Also after the phone has closed the app in between: it simply starts again on the same photos.
+        val uris = incoming(intent)
+        if (uris.isEmpty()) {
+            Actions.toast(this, "There was nothing to share.")
+            finish()
+            return
         }
+        job.start(uris)
     }
 
     @Suppress("DEPRECATION")
@@ -84,40 +121,15 @@ class ShareSafeActivity : ComponentActivity() {
         return out
     }
 
-    private fun run(uris: List<Uri>) {
-        if (uris.isEmpty()) {
-            Actions.toast(this, "There was nothing to share.")
-            finish()
-            return
+    private fun handOver(ready: List<File>, skipped: Int) {
+        if (skipped > 0) {
+            Actions.toast(
+                this,
+                if (ready.isEmpty()) "Torus Gallery could not make ${if (skipped == 1) "that" else "those"} safe, so nothing was shared."
+                else "$skipped could not be made safe and ${if (skipped == 1) "was" else "were"} left out.",
+            )
         }
-        lifecycleScope.launch {
-            val ready = ArrayList<File>()
-            var skipped = 0
-            withContext(Dispatchers.IO) {
-                Store.purgeScratch(this@ShareSafeActivity)
-                for ((n, uri) in uris.withIndex()) {
-                    if (uris.size > 1) status = "Making safe… ${n + 1} of ${uris.size}"
-                    val out = try {
-                        Work.forSharing(this@ShareSafeActivity, uri)
-                    } catch (e: Throwable) {
-                        null
-                    }
-                    // Only a copy that really is safe is passed on.
-                    if (out?.file != null && out.safe) ready.add(out.file) else {
-                        out?.file?.delete()
-                        skipped++
-                    }
-                }
-            }
-            if (skipped > 0) {
-                Actions.toast(
-                    this@ShareSafeActivity,
-                    if (ready.isEmpty()) "Torus Gallery could not make ${if (skipped == 1) "that" else "those"} safe, so nothing was shared."
-                    else "$skipped could not be made safe and ${if (skipped == 1) "was" else "were"} left out.",
-                )
-            }
-            if (ready.isNotEmpty()) Actions.share(this@ShareSafeActivity, ready)
-            finish()
-        }
+        if (ready.isNotEmpty()) Actions.share(this, ready)
+        finish()
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -266,7 +267,7 @@ fun HomeScreen(nav: Nav) {
                         confirmLabel = "Create",
                         onDismiss = { naming = false },
                         onSubmit = { typed ->
-                            val r = Store.createAlbum(Store.albumsRoot, typed)
+                            val r = withContext(Dispatchers.IO) { Store.createAlbum(Store.albumsRoot, typed) }
                             val dir = r.getOrNull()
                             if (dir != null) {
                                 nav.push(Screen.AlbumView(Source.Dir(dir.path)))
@@ -328,15 +329,36 @@ fun HomeScreen(nav: Nav) {
     }
 }
 
+/** The phone would not hand over its list of photos. Nothing is wrong with the photos themselves. */
+@Composable
+private fun CannotRead(pad: PaddingValues) {
+    val ctx = LocalContext.current
+    Column(Modifier.fillMaxSize().padding(pad).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Your photos could not be listed", style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "The phone's own index of photos did not answer. They have not been touched. Try again in a moment.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(20.dp))
+        androidx.compose.material3.Button(onClick = { Library.refresh(ctx, quick = true) }) { Text("Try again") }
+    }
+}
+
 @Composable
 private fun PhotosTab(nav: Nav, pad: PaddingValues, selection: Selection) {
     val ctx = LocalContext.current
     val all = Library.all
     val session by SessionBus.state.collectAsState()
     if (!Library.loaded) {
-        Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
+        if (Library.trouble) CannotRead(pad) else Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(strokeWidth = 3.dp)
         }
+        return
+    }
+    if (all.isEmpty() && Library.trouble) {
+        CannotRead(pad)
         return
     }
     if (all.isEmpty()) {
@@ -348,8 +370,8 @@ private fun PhotosTab(nav: Nav, pad: PaddingValues, selection: Selection) {
         )
         return
     }
-    val today = remember(all) { java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR) to all.size }
-    val memories by produceState(emptyList<MediaItem>(), today) {
+    val today = rememberDay()
+    val memories by produceState(emptyList<MediaItem>(), today, all) {
         value = withContext(Dispatchers.Default) {
             val now = System.currentTimeMillis()
             all.filter { !it.isVideo && uk.jj.torusgallery.data.OnThisDay.test(it.time, now) }
@@ -477,22 +499,27 @@ private fun AlbumsTab(nav: Nav, pad: PaddingValues) {
 
     // How many photos each of Torus Gallery's own albums holds. Counted off the main thread.
     val favCount = Favs.count
-    val read = Scanner.verdicts.size / 40
+    val read = Scanner.rev
     val metaTick = Meta.tick
-    val looked = Indexer.done / 50
-    val tags = remember(metaTick) { Meta.allTags() }
+    val looked = Indexer.rev
+    val day = rememberDay()
+    // Tags and people are counted from the photos on show, so nothing in a hidden album or the bin gives itself away here.
+    val visible = remember(all) { all.mapTo(HashSet(all.size * 2)) { it.path } }
+    val tags = remember(metaTick, visible) { Meta.allTags(visible) }
     val placeTick = uk.jj.torusgallery.data.Places.tick
     val placed = remember(all, placeTick) { all.count { uk.jj.torusgallery.data.Places.of(it) != null } }
     val faceTick = uk.jj.torusgallery.data.Faces.tick
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { uk.jj.torusgallery.data.Faces.load(ctx) } }
-    val people = remember(faceTick) { uk.jj.torusgallery.data.Faces.people.filter { !it.hidden } }
+    val people = remember(faceTick, visible) { uk.jj.torusgallery.data.Faces.let { f -> f.shown(visible, f.people.filter { !it.hidden }) } }
     val trips by produceState(emptyList<uk.jj.torusgallery.data.Trip>(), all, placeTick) {
         value = withContext(Dispatchers.Default) { uk.jj.torusgallery.data.TripList.find(all) }
     }
     val bursts by produceState(0, all) {
         value = withContext(Dispatchers.Default) { uk.jj.torusgallery.data.BurstList.find(all).size }
     }
-    val smart by produceState(emptyList<Pair<Smart, Int>>(), all, favCount, read, metaTick, looked) {
+    val smart by produceState(emptyList<Pair<Smart, Int>>(), all, favCount, read, metaTick, looked, day) {
+        // Several things can finish close together: they are counted once, a moment later.
+        kotlinx.coroutines.delay(150)
         value = withContext(Dispatchers.Default) {
             val now = System.currentTimeMillis() / 1000
             Smart.entries.map { s -> s to all.count { s.test(it, now) } }.filter { it.second > 0 }
@@ -550,7 +577,7 @@ private fun AlbumsTab(nav: Nav, pad: PaddingValues) {
                 Column {
                     Text("Trips", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, bottom = 8.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(trips, key = { it.title + it.items.size }) { t ->
+                        items(trips, key = { it.id }) { t ->
                             TripCard(t) { nav.push(Screen.AlbumView(Source.Paths(t.items.map { m -> m.path }, t.title))) }
                         }
                     }
@@ -588,7 +615,10 @@ private fun AlbumsTab(nav: Nav, pad: PaddingValues) {
             )
         }
     }
-    menuFor?.let { a -> AlbumMenuSheet(a, nav, onDismiss = { menuFor = null }) }
+    // The questions belong to this screen, not to the menu, so they are still here once the menu has gone.
+    val jobs = rememberAlbumJobs(nav)
+    menuFor?.let { a -> AlbumMenuSheet(a, jobs, onDismiss = { menuFor = null }) }
+    AlbumJobsHost(jobs)
 }
 
 @Composable
@@ -668,10 +698,9 @@ private fun AlbumCard(album: Album, pinned: Boolean, onClick: () -> Unit, onLong
 /** Everything that can be done to an album, opened by holding a finger on it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AlbumMenuSheet(album: Album, nav: Nav, onDismiss: () -> Unit) {
+fun AlbumMenuSheet(album: Album, jobs: AlbumJobs, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
     val ops = LocalOps.current
-    val jobs = rememberAlbumJobs(nav)
     val pinned = album.dir in Prefs.pinned
     val system = Store.isSystemFolder(album.dir)
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -691,7 +720,6 @@ fun AlbumMenuSheet(album: Album, nav: Nav, onDismiss: () -> Unit) {
             if (!system) SheetRow("Delete album", danger = true) { onDismiss(); jobs.delete = album }
         }
     }
-    AlbumJobsHost(jobs)
 }
 
 @Composable
@@ -714,16 +742,36 @@ class AlbumJobs(private val ops: PhotoOps, private val ctx: android.content.Cont
     fun hide(dir: String) {
         Prefs.setExcluded(dir, true)
         Library.refilter()
+        redrawWidgets()
         ops.say("${Naming.leaf(dir)} is hidden from Torus Gallery. Its photos have not been touched.") {
             Prefs.setExcluded(dir, false)
             Library.refilter()
+            redrawWidgets()
         }
     }
 
-    fun runDelete(a: Album) {
+    private fun redrawWidgets() {
+        uk.jj.torusgallery.PhotoWidget.refresh(ctx)
+        uk.jj.torusgallery.OnThisDayWidget.refresh(ctx)
+    }
+
+    /** [agreed] are the files the question was about. If the folder holds anything else by now, it is asked again. */
+    fun runDelete(a: Album, agreed: List<File>) {
         ops.work("Deleting…") {
-            val binned = Store.deleteAlbum(ctx, File(a.dir))
-            ops.say("${a.name} deleted. ${plural(binned.size)} moved to the bin.", if (binned.isEmpty()) null else {
+            val now = Store.albumFiles(File(a.dir))
+            if (now.map { it.path }.toSet() != agreed.map { it.path }.toSet()) {
+                withContext(Dispatchers.Main) { delete = a }
+                ops.say("${a.name} changed while you were being asked, so nothing was deleted.")
+                return@work
+            }
+            val binned = Store.deleteAlbum(ctx, File(a.dir), agreed)
+            val left = Store.albumFiles(File(a.dir)).size
+            val said = when {
+                left > 0 -> "${a.name} is still there: ${plural(left)} could not be moved to the bin." + if (binned.isNotEmpty()) " ${plural(binned.size)} did go." else ""
+                File(a.dir).exists() -> "${plural(binned.size)} moved to the bin. The folder ${a.name} stays, because there are other folders or files in it."
+                else -> "${a.name} deleted. ${plural(binned.size)} moved to the bin."
+            }
+            ops.say(said, if (binned.isEmpty()) null else {
                 {
                     val n = withContext(Dispatchers.IO) { Store.restore(ctx, binned) }
                     ops.say("${plural(n)} put back.")
@@ -751,7 +799,7 @@ fun AlbumJobsHost(jobs: AlbumJobs) {
             confirmLabel = "Rename",
             onDismiss = { jobs.rename = null },
             onSubmit = { typed ->
-                val r = Store.renameAlbum(ctx, File(dir), typed)
+                val r = withContext(Dispatchers.IO) { Store.renameAlbum(ctx, File(dir), typed) }
                 val to = r.getOrNull()
                 if (to != null) {
                     jobs.renamedTo = to.path
@@ -761,14 +809,18 @@ fun AlbumJobsHost(jobs: AlbumJobs) {
         )
     }
     jobs.delete?.let { a ->
+        // What is really in the folder, not what is on show: some of it may be hidden or not yet in the phone's index.
+        val files by androidx.compose.runtime.produceState<List<File>?>(null, a) { value = withContext(Dispatchers.IO) { Store.albumFiles(File(a.dir)) } }
+        val inside = files ?: return@let
         ConfirmDialog(
             title = "Delete ${a.name}?",
-            text = "Its ${plural(a.count, "photo or video", "photos and videos")} ${if (a.count == 1) "goes" else "go"} to the bin " +
-                "and can be put back for ${Store.BIN_DAYS} days. Folders inside it are not touched.",
+            text = (if (inside.isEmpty()) "There are no photos or videos in it."
+                else "Its ${plural(inside.size, "photo or video", "photos and videos")} ${if (inside.size == 1) "goes" else "go"} to the bin " +
+                    "and can be put back for ${Store.BIN_DAYS} days.") + " Folders inside it are not touched.",
             confirmLabel = "Delete",
             destructive = true,
             onDismiss = { jobs.delete = null },
-            onConfirm = { jobs.runDelete(a) },
+            onConfirm = { jobs.runDelete(a, inside) },
         )
     }
 }
@@ -790,11 +842,16 @@ private fun SearchTab(
     val all = Library.all
     val favs = Favs.count
     val needsRead = Filter.SAFE in filters || Filter.NOT_SAFE in filters || Filter.LOCATED in filters
-    val read = if (needsRead) Scanner.verdicts.size / 40 else 0
+    val read = if (needsRead) Scanner.rev else 0
     val metaTick = Meta.tick
-    val looked = Indexer.done / 25
+    val looked = Indexer.rev
     val placeTick = uk.jj.torusgallery.data.Places.tick
-    val results = remember(source, all, favs, read, metaTick, looked, placeTick) { Library.items(source) }
+    val faceTick = uk.jj.torusgallery.data.Faces.tick
+    val policy = Prefs.policy
+    // Worked out away from the screen's own thread, and given up at once when another letter is typed.
+    val results by produceState(emptyList<MediaItem>(), source, all, favs, read, metaTick, looked, placeTick, faceTick, policy) {
+        value = withContext(Dispatchers.Default) { Library.items(source) }
+    }
     val asked = query.isNotBlank() || filters.isNotEmpty()
 
     Column(Modifier.fillMaxSize().padding(bottom = pad.calculateBottomPadding())) {
@@ -832,7 +889,7 @@ private fun SearchTab(
         }
         if (Prefs.searchInside) IndexProgress(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), "Reading your photos, so they can be searched…")
         when {
-            !asked -> SearchHints()
+            !asked -> SearchHints(Modifier.weight(1f))
             results.isEmpty() -> EmptyState(
                 pad = PaddingValues(0.dp),
                 icon = Icons.Rounded.Search,
@@ -861,8 +918,8 @@ private fun SearchTab(
 }
 
 @Composable
-private fun SearchHints() {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp)) {
+private fun SearchHints(modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp)) {
         Text("What you can type", style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(10.dp))
         for ((what, example) in listOf(

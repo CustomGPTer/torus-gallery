@@ -40,28 +40,39 @@ object PrivatePrefs {
     private lateinit var sp: SharedPreferences
     fun init(c: Context) { sp = c.getSharedPreferences("private_settings", Context.MODE_PRIVATE).also { load(it) } }
 
-    /** Seconds with no touch before the Private album locks itself. 0 = never. */
-    var idleSeconds by mutableIntStateOf(30); private set
+    private var realIdle by mutableIntStateOf(30)
+    private var realLeave by mutableIntStateOf(0)
+    private var decoyIdle by mutableIntStateOf(-1)
+    private var decoyLeave by mutableIntStateOf(-1)
+    /** Seconds with no touch before the open album locks itself. 0 = never. The decoy keeps its own, so it can never loosen the real one. */
+    val idleSeconds: Int get() = if (Private.decoyOpen && decoyIdle >= 0) decoyIdle else realIdle
     /** Seconds away from the app before it locks. 0 = straight away. */
-    var leaveSeconds by mutableIntStateOf(0); private set
+    val leaveSeconds: Int get() = if (Private.decoyOpen && decoyLeave >= 0) decoyLeave else realLeave
     var intruderPhoto by mutableStateOf(false); private set
     /** The backup reminder is not shown again before this time. */
     var remindAfter by mutableStateOf(0L); private set
+    /** How many break-in entries had been written when the log was last looked at, and how many have been written in all. The log itself keeps only the latest 100. */
     var seenIntruders by mutableIntStateOf(0); private set
+    var totalIntruders by mutableIntStateOf(0); private set
     /** A recovery code was shown but never confirmed as written down (the album locked first). */
     var codePending by mutableStateOf(false); private set
 
     private fun load(s: SharedPreferences) {
-        idleSeconds = s.getInt("idleSeconds", 30)
-        leaveSeconds = s.getInt("leaveSeconds", 0)
+        realIdle = s.getInt("idleSeconds", 30)
+        realLeave = s.getInt("leaveSeconds", 0)
+        decoyIdle = s.getInt("decoyIdleSeconds", -1)
+        decoyLeave = s.getInt("decoyLeaveSeconds", -1)
         intruderPhoto = s.getBoolean("intruderPhoto", false)
         remindAfter = s.getLong("remindAfter", 0L)
         seenIntruders = s.getInt("seenIntruders", 0)
+        totalIntruders = s.getInt("totalIntruders", -1)
         codePending = s.getBoolean("codePending", false)
     }
 
-    fun updateIdle(v: Int) { idleSeconds = v; sp.edit().putInt("idleSeconds", v).apply() }
-    fun updateLeave(v: Int) { leaveSeconds = v; sp.edit().putInt("leaveSeconds", v).apply() }
+    fun updateIdle(v: Int) = if (Private.decoyOpen) { decoyIdle = v; sp.edit().putInt("decoyIdleSeconds", v).apply() } else { realIdle = v; sp.edit().putInt("idleSeconds", v).apply() }
+    fun updateLeave(v: Int) = if (Private.decoyOpen) { decoyLeave = v; sp.edit().putInt("decoyLeaveSeconds", v).apply() } else { realLeave = v; sp.edit().putInt("leaveSeconds", v).apply() }
+    /** [inLog]: what is in the log now, the starting count for an album made before the running count existed. */
+    fun countIntruder(inLog: Int, add: Int) { totalIntruders = (if (totalIntruders < 0) inLog else totalIntruders) + add; sp.edit().putInt("totalIntruders", totalIntruders).apply() }
     fun updateIntruderPhoto(v: Boolean) { intruderPhoto = v; sp.edit().putBoolean("intruderPhoto", v).apply() }
     fun snoozeReminder(until: Long) { remindAfter = until; sp.edit().putLong("remindAfter", until).apply() }
     fun updateSeen(v: Int) { seenIntruders = v; sp.edit().putInt("seenIntruders", v).apply() }
@@ -72,6 +83,10 @@ object PrivatePrefs {
 /** One locked space: the real Private album, or the decoy that a second PIN opens. */
 class Space(val files: VaultFiles) {
     var keyFile: KeyFile? = null
+        set(v) { field = v; rev++ }
+    /** Goes up whenever the key file changes, so screens that offer the fingerprint notice it going. */
+    var rev by mutableIntStateOf(0)
+        private set
     val exists: Boolean get() = keyFile != null
 }
 
@@ -117,6 +132,9 @@ object Private {
     @Volatile private var mk: ByteArray? = null
     private var openSpace: Space? = null
 
+    /** Something the person should be told once the album is open (a damaged list that was repaired, say). */
+    var tell by mutableStateOf<String?>(null)
+
     /** After opening with the recovery code: ask for a new PIN or password before anything else. */
     var mustSetNewSecret by mutableStateOf(false)
 
@@ -125,6 +143,10 @@ object Private {
     // ---------- Auto-lock ----------
     @Volatile private var lastTouch = 0L
     @Volatile private var leftAt = -1L
+    /** False from the moment the app leaves the screen until it is back. */
+    @Volatile private var inFront = true
+    /** How many times the app has left the screen: an unlock that was under way when it did is not let through. */
+    @Volatile private var aways = 0
     /** Set while the app has handed over to the phone for a moment (choosing a backup file), so leaving does not lock. */
     @Volatile var holdOpen = false
     /** Set while a private video is playing, so the album does not lock under it. */
@@ -137,7 +159,7 @@ object Private {
 
     fun init(context: Context) {
         if (::app.isInitialized && app === context.applicationContext) return
-        store?.close(); store = null; mk = null; openSpace = null
+        store?.close(); store = null; mk = null; openSpace = null; inFront = true
         app = context.applicationContext
         PrivatePrefs.init(app)
         guard = app.getSharedPreferences("private_guard", Context.MODE_PRIVATE)
@@ -154,13 +176,20 @@ object Private {
             if (!s.files.keys.exists() && tmp.exists()) tmp.renameTo(s.files.keys)
             s.keyFile = readKeyFile(s.files.keys) ?: readKeyFile(File(s.files.root, "keys.bak"))
         }
-        // Files with no key file are the remains of a restore that was never finished.
-        if (!real.files.exists() && real.files.root.exists()) real.files.root.deleteRecursively()
-        if (!decoy.files.exists() && decoy.files.root.exists()) decoy.files.root.deleteRecursively()
-        if (!real.exists && decoy.files.root.exists()) decoy.files.root.deleteRecursively().also { decoy.keyFile = null }
+        // Files with no key file at all. A restore that never finished says so with a marker and is cleared away; anything else
+        // is put to one side, not deleted. A key file that is there but could not be read is left exactly as it is.
+        for (s in listOf(real, decoy)) {
+            if (s.files.exists() || !s.files.root.exists()) continue
+            val holds = !File(s.files.root, RESTORING).exists() && !s.files.blobs.list().isNullOrEmpty()
+            if (!holds || !s.files.root.renameTo(File(s.files.root.parentFile, s.files.root.name + "-kept-" + System.currentTimeMillis()))) {
+                if (!holds) s.files.root.deleteRecursively()
+            }
+        }
         state = if (real.files.exists()) PState.LOCKED else PState.NONE
         decoyOpen = false
     }
+
+    private const val RESTORING = "restoring"
 
     private fun readKeyFile(f: File): KeyFile? = try {
         if (f.exists()) J.decodeFromString(KeyFile.serializer(), f.readText()) else null
@@ -229,6 +258,7 @@ object Private {
     /** Makes the Private album. With [restoredMk] the files of a restored backup are already in place. Returns the recovery code. */
     @Synchronized
     fun create(method: String, secret: CharArray, restoredMk: ByteArray? = null): String {
+        val away = aways
         real.files.mkdirs()
         val key = restoredMk ?: Rng.bytes(32)
         val vaultId = Rng.bytes(16)
@@ -243,9 +273,13 @@ object Private {
             s.update { it.copy(sealPub = p.b64(), sealPriv = q.b64()) }
             pub = p.b64()
         }
+        File(real.files.root, RESTORING).delete()
         saveKeyFile(real, KeyFile(vaultId = vaultId.b64(), method = method, primary = primary, recovery = recovery, sealPub = pub))
         guard.edit().clear().putInt("secretBoot", bootCount()).apply()
         becomeOpen(real, s, key, usedSecret = true)
+        if (restoredMk == null) key.fill(0)
+        // Left while it was being set up: it is made, but it waits to be unlocked like any other time.
+        if (away != aways && !inFront && PrivatePrefs.leaveSeconds == 0) lock()
         return code
     }
 
@@ -255,6 +289,7 @@ object Private {
      */
     @Synchronized
     fun unlock(secret: CharArray, onWrong: ((File?) -> Unit)? = null): Unlock {
+        val away = aways
         val kf = real.keyFile ?: return Unlock.Failed("The Private album's key file could not be read. Restart the phone and try again. Nothing has been deleted.")
         if (isOpen) return Unlock.Ok
         val wait = remainingWaitMs()
@@ -262,13 +297,13 @@ object Private {
         val binder = binderFactory()
         try {
             val key = KeySlots.open(kf.primary, secret, kf.vaultId.unb64(), "primary", binder)
-            if (key != null) return openWith(real, key, usedSecret = true)
+            if (key != null) return openWith(real, key, usedSecret = true, away).also { key.fill(0) }
             val dk = decoy.keyFile
             if (dk != null) {
                 val dkey = KeySlots.open(dk.primary, secret, dk.vaultId.unb64(), "primary", binder)
                 if (dkey != null) {
                     logIntruder("The decoy PIN or password was used", null)
-                    return openWith(decoy, dkey, usedSecret = false)
+                    return openWith(decoy, dkey, usedSecret = false, away).also { dkey.fill(0) }
                 }
             }
         } catch (_: DeviceKeyException) {
@@ -290,6 +325,7 @@ object Private {
     /** Opens the real album with the recovery code. A new PIN or password must be chosen straight after. */
     @Synchronized
     fun unlockWithRecovery(code: String): Unlock {
+        val away = aways
         val kf = real.keyFile ?: return Unlock.Failed("There is no Private album on this phone.")
         val wait = remainingWaitMs()
         if (wait > 0) return Unlock.Wait(wait)
@@ -305,34 +341,60 @@ object Private {
             logIntruder("A wrong recovery code was typed", null)
             return Unlock.Wrong
         }
-        val r = openWith(real, key, usedSecret = false)
+        val r = openWith(real, key, usedSecret = false, away)
+        key.fill(0)
         if (r == Unlock.Ok) mustSetNewSecret = true
         return r
     }
 
     /** Opens the real album with the key the fingerprint sensor released. */
     @Synchronized
-    fun unlockWithBio(key: ByteArray): Unlock = openWith(real, key, usedSecret = false)
+    fun unlockWithBio(key: ByteArray): Unlock {
+        val away = aways
+        if (key.all { it == 0.toByte() }) {
+            // Saved by a version that stored an emptied key: it can open nothing, so it is switched off.
+            disableBio()
+            return Unlock.Failed("Fingerprint unlock has to be set up again. Use your ${word(realMethod)}, then switch it on in the Private album's settings.")
+        }
+        return openWith(real, key, usedSecret = false, away)
+    }
 
-    private fun openWith(space: Space, key: ByteArray, usedSecret: Boolean): Unlock = try {
-        val s = VaultStore(space.files, key)
-        s.load()
-        becomeOpen(space, s, key, usedSecret)
-        Unlock.Ok
+    /** Opens [space]. [key] stays the caller's to clear: the album keeps a copy of its own. */
+    private fun openWith(space: Space, key: ByteArray, usedSecret: Boolean, away: Int): Unlock = try {
+        // Versions up to 1.2.4 could save an emptied key when the PIN was changed straight after a restore or a fingerprint unlock.
+        if (key.all { it == 0.toByte() }) Unlock.Failed("This ${word(space.keyFile?.method ?: "PIN")} was saved by an older version with a fault and cannot open the album. Tap \"Forgot it?\" and use your recovery code, then choose a new one. Nothing has been deleted.")
+        else {
+            val s = VaultStore(space.files, key)
+            s.load()
+            // The app was left while this was being checked, and the album is set to lock as soon as that happens.
+            if (away != aways && !holdOpen && (PrivatePrefs.leaveSeconds == 0 || !inFront)) {
+                s.close()
+                Unlock.Failed("Torus Gallery was left before the album had opened, so it stayed locked.")
+            } else {
+                becomeOpen(space, s, key, usedSecret)
+                Unlock.Ok
+            }
+        }
     } catch (e: Exception) {
         Unlock.Failed(e.message ?: "The Private album could not be opened.")
     }
 
     private fun becomeOpen(space: Space, s: VaultStore, key: ByteArray, usedSecret: Boolean) {
         store = s
-        mk = key
+        mk?.fill(0)
+        mk = key.copyOf()
         openSpace = space
         val e = guard.edit().putInt("fails", 0).putLong("lockLen", 0)
         if (usedSecret && space === real) e.putInt("secretBoot", bootCount())
         e.apply()
-        purgeBin()
+        if (s.degraded) {
+            val found = try { s.recoverOrphans() } catch (_: Exception) { 0 }
+            tell = "The Private album's list was damaged, so the copy saved just before it was used." +
+                (if (found > 0) " ${if (found == 1) "1 photo or video that was" else "$found photos and videos that were"} not on that list ${if (found == 1) "has" else "have"} been found and added back." else "") +
+                " Nothing has been deleted. Please check everything is here, then make a new backup."
+        } else purgeBin()
         lastTouch = rt()
-        leftAt = -1L
+        if (inFront) leftAt = -1L
         generation++
         decoyOpen = space === decoy
         state = PState.OPEN
@@ -365,18 +427,21 @@ object Private {
     }
 
     fun onAppStop() {
+        inFront = false
+        aways++
         leftAt = rt()
         if (isOpen && PrivatePrefs.leaveSeconds == 0 && !holdOpen) lock()
     }
 
     fun onAppStart() {
         if (isOpen && !holdOpen && leftAt >= 0 && rt() - leftAt >= PrivatePrefs.leaveSeconds * 1000L) lock()
+        inFront = true
         holdOpen = false
         leftAt = -1L
         lastTouch = rt()
     }
 
-    fun onScreenOff() = lock()
+    fun onScreenOff() { inFront = false; aways++; leftAt = rt(); lock() }
 
     // ---------- Changing the keys ----------
 
@@ -483,19 +548,52 @@ object Private {
 
     // ---------- Backup ----------
 
-    fun backupTo(out: OutputStream, password: CharArray, progress: (Long, Long) -> Unit = { _, _ -> }) {
-        val key = mk ?: throw IllegalStateException("Locked")
-        val s = store ?: throw IllegalStateException("Locked")
-        val space = openSpace ?: throw IllegalStateException("Locked")
-        s.update { it.copy(lastBackup = System.currentTimeMillis()) }
-        Backup.write(out, password, key, space.files, progress)
+    /** [left]: names of items that could not be read and so are not in the file. */
+    class BackupResult(val saved: Int, val left: List<String>)
+
+    /**
+     * Writes everything to [out] and closes it. Works from its own copy of the key and of the list, so locking part way
+     * ends in an error, never in a file that looks finished and cannot be opened. With [reopen] the finished file is
+     * read back from start to end. The "last backed up" date moves only after all of that.
+     */
+    fun backupTo(out: OutputStream, password: CharArray, progress: (Long, Long) -> Unit = { _, _ -> }, reopen: (() -> InputStream)? = null): BackupResult {
+        val s: VaultStore
+        val space: Space
+        val key: ByteArray
+        synchronized(this) {
+            s = store ?: throw IllegalStateException("Locked")
+            space = openSpace ?: throw IllegalStateException("Locked")
+            key = (mk ?: throw IllegalStateException("Locked")).copyOf()
+        }
+        try {
+            val now = System.currentTimeMillis()
+            val r = out.use { Backup.write(it, password, key, s, now, progress) }
+            if (reopen != null) reopen().use { Backup.check(it, password, key, r.saved) }
+            if (store !== s) throw IllegalStateException("Locked")
+            s.update { it.copy(lastBackup = now) }
+            return r
+        } finally {
+            key.fill(0)
+        }
     }
 
     /** Unpacks a backup into the empty real album and returns its main key; [create] must follow with a new PIN. */
     fun restoreFrom(inp: InputStream, password: CharArray, total: Long, progress: (Long, Long) -> Unit = { _, _ -> }): ByteArray {
         check(!real.exists) { "There is already a Private album on this phone" }
         if (real.files.root.exists()) real.files.root.deleteRecursively()
-        return Backup.restore(inp, password, real.files, total, progress)
+        real.files.mkdirs()
+        File(real.files.root, RESTORING).createNewFile()
+        val key = Backup.restore(inp, password, real.files, total, progress)
+        try {
+            VaultStore(real.files, key).also { it.load() }.close()
+        } catch (_: Exception) {
+            real.files.root.deleteRecursively()
+            throw BadBackup(
+                if (key.all { it == 0.toByte() }) "This backup was made by an older version with a fault that left its key out, so it cannot be opened. An earlier backup file may still work."
+                else "This backup is damaged",
+            )
+        }
+        return key
     }
 
     fun backupDue(now: Long = System.currentTimeMillis()): Boolean {
@@ -524,6 +622,7 @@ object Private {
         try { binderFactory().destroy() } catch (_: Exception) {}
         try { bioKeyRemover() } catch (_: Exception) {}
         File(app.filesDir, "private").deleteRecursively()
+        File(app.cacheDir, "share/private").deleteRecursively()
         guard.edit().clear().apply()
         PrivatePrefs.reset()
         mustSetNewSecret = false
@@ -534,7 +633,7 @@ object Private {
 
     // ---------- Break-in log: written while locked, readable only inside the real album ----------
 
-    fun logIntruder(source: String, photo: ByteArray?, time: Long = System.currentTimeMillis()): File? {
+    fun logIntruder(source: String, photo: ByteArray?, time: Long = System.currentTimeMillis(), isNew: Boolean = true): File? {
         val pub = real.keyFile?.sealPub ?: return null
         return try {
             val bos = ByteArrayOutputStream()
@@ -545,7 +644,9 @@ object Private {
             }
             real.files.intruder.mkdirs()
             val f = File(real.files.intruder, "$time-${Rng.bytes(4).hex()}.bin")
+            val before = intruderCount()
             f.writeBytes(SealedBox.seal(pub.unb64(), bos.toByteArray()))
+            if (isNew) PrivatePrefs.countIntruder(before, 1)
             val all = real.files.intruder.listFiles()?.sortedBy { it.name }
             if (all != null && all.size > 100) all.take(all.size - 100).forEach { it.delete() }
             f
@@ -558,7 +659,7 @@ object Private {
     fun attachIntruderPhoto(entry: File?, photo: ByteArray) {
         val time = entry?.name?.substringBefore('-')?.toLongOrNull() ?: System.currentTimeMillis()
         val source = readOne(entry)?.source ?: "A wrong PIN or password was typed"
-        if (logIntruder(source, photo, time) != null) entry?.delete()
+        if (logIntruder(source, photo, time, isNew = entry == null) != null) entry?.delete()
     }
 
     private fun readOne(f: File?): IntruderEntry? {
@@ -579,14 +680,19 @@ object Private {
 
     fun intruderCount(): Int = real.files.intruder.listFiles()?.size ?: 0
 
+    /** Entries written since the log was last opened, however full it is. */
+    val newIntruders: Int get() = ((if (PrivatePrefs.totalIntruders < 0) intruderCount() else PrivatePrefs.totalIntruders) - PrivatePrefs.seenIntruders).coerceAtLeast(0)
+
+    fun markIntrudersSeen() { PrivatePrefs.countIntruder(intruderCount(), 0); PrivatePrefs.updateSeen(PrivatePrefs.totalIntruders) }
+
     fun readIntruders(): List<IntruderEntry> {
         if (openSpace !== real) return emptyList()
         return real.files.intruder.listFiles()?.sortedByDescending { it.name }?.mapNotNull { readOne(it) } ?: emptyList()
     }
 
     fun clearIntruders() {
+        markIntrudersSeen()
         real.files.intruder.listFiles()?.forEach { it.delete() }
-        PrivatePrefs.updateSeen(0)
     }
 
     // ---------- What is inside ----------
@@ -603,6 +709,7 @@ object Private {
             s.update { idx -> idx.copy(items = idx.items.filter { it.id !in ids }) }
             old.forEach { s.deleteBlob(it.id) }
         } catch (_: Exception) {
+            return
         }
         s.removeOrphans()
     }
@@ -653,10 +760,18 @@ object Private {
         val thumb: () -> ByteArray?,
         /** The gallery file to delete once it is stored, or null to leave the original alone. */
         val removeAfter: File?,
+        /** What the original looked like when it was chosen: compared again before it is deleted, so a newer file under the same name is never lost. */
+        val stamp: (() -> String?)? = null,
     )
 
     /** [stopped]: how many were not reached because the album locked part way (they are left where they were). */
-    class AddResult(val added: Int, val failed: List<String>, val removed: List<File>, val notRemoved: List<File>, val stopped: Int = 0)
+    class AddResult(
+        val added: Int, val failed: List<String>, val removed: List<File>, val notRemoved: List<File>, val stopped: Int = 0,
+        /** Originals that changed while they were being moved in: the copy inside is the earlier one, and these were left alone. */
+        val changed: List<File> = emptyList(),
+        /** Set when the phone ran into trouble saving, so the rest were not tried. */
+        val problem: String? = null,
+    )
 
     /**
      * Encrypts each file into the album, reads it back to check it, saves the list, and only then
@@ -667,10 +782,13 @@ object Private {
         val failed = ArrayList<String>()
         val removed = ArrayList<File>()
         val notRemoved = ArrayList<File>()
+        val changed = ArrayList<File>()
+        var problem: String? = null
         var added = 0
         var stopped = 0
         incoming.chunked(8).forEachIndexed { batchNo, batch ->
-            val made = ArrayList<Pair<VItem, File?>>()
+            if (problem != null) { batch.forEach { failed.add(it.name) }; return@forEachIndexed }
+            val made = ArrayList<Triple<VItem, Incoming, String?>>()
             batch.forEachIndexed { i, inc ->
                 // Locked part way (screen off, Lock pressed): the rest are left exactly where they are.
                 if (store !== s) {
@@ -680,17 +798,18 @@ object Private {
                 progress(batchNo * 8 + i, incoming.size)
                 val id = Rng.id()
                 try {
+                    val stamp = inc.stamp?.invoke()
                     val size = inc.open().use { s.addBlob(id, it) }
                     val t = try { inc.thumb() } catch (_: Throwable) { null }
                     if (t != null) s.writeThumb(id, t)
                     made.add(
-                        VItem(
-                            id = id, name = inc.name, mime = inc.mime, size = size,
+                        Triple(VItem(
+                            id = id, name = safeName(inc.name, inc.mime), mime = inc.mime, size = size,
                             kind = if (inc.video) Kind.VIDEO else Kind.PHOTO,
                             added = System.currentTimeMillis(), modified = inc.modified, taken = inc.taken,
                             origPath = inc.origPath, width = inc.width, height = inc.height,
                             durationMs = inc.durationMs, hasThumb = t != null,
-                        ) to inc.removeAfter,
+                        ), inc, stamp),
                     )
                 } catch (e: Throwable) {
                     s.deleteBlob(id)
@@ -700,21 +819,40 @@ object Private {
             if (made.isNotEmpty()) {
                 try {
                     s.update { idx -> idx.copy(items = idx.items + made.map { it.first }) }
-                } catch (e: IllegalStateException) {
-                    // Locked between storing and listing them: they were not listed, so their originals stay.
-                    for ((item, _) in made) s.deleteBlob(item.id)
-                    stopped += made.size
+                } catch (e: Exception) {
+                    // Not listed, so their originals stay. Batches already done are finished and are reported as such.
+                    for ((item, _, _) in made) s.deleteBlob(item.id)
+                    if (store !== s) stopped += made.size
+                    else {
+                        failed += made.map { it.second.name }
+                        problem = "The phone could not save the album's list. It may be out of space."
+                    }
                     return@forEachIndexed
                 }
                 added += made.size
-                for ((_, f) in made) {
-                    if (f == null) continue
+                for ((_, inc, stamp) in made) {
+                    val f = inc.removeAfter ?: continue
+                    if (f.exists() && inc.stamp != null && (stamp == null || inc.stamp.invoke() != stamp)) { changed.add(f); continue }
                     if (f.delete() || !f.exists()) removed.add(f) else notRemoved.add(f)
                 }
             }
         }
         progress(incoming.size, incoming.size)
-        return AddResult(added, failed, removed, notRemoved, stopped)
+        return AddResult(added, failed, removed, notRemoved, stopped, changed, problem)
+    }
+
+    /**
+     * A plain file name from whatever another app called its photo: no folders, no dots to climb with, not too long.
+     * Also used on names already inside the album, so older ones are safe on the way out.
+     */
+    fun safeName(label: String, mime: String = ""): String {
+        val last = label.replace('\\', '/').trimEnd('/').substringAfterLast('/').filter { !it.isISOControl() && it !in ":*?\"<>|" }.trim().trimStart('.').trim()
+        val dot = last.lastIndexOf('.')
+        var ext = if (dot > 0) last.substring(dot).take(12) else ""
+        if (ext.isEmpty() && mime.isNotEmpty()) ext = when { mime == "image/png" -> ".png"; mime.startsWith("video/") -> ".mp4"; mime.startsWith("image/") -> ".jpg"; else -> "" }
+        var base = (if (dot > 0) last.substring(0, dot) else last).ifBlank { "Photo" }
+        while ((base + ext).toByteArray().size > 180) base = base.dropLast(1)
+        return base + ext
     }
 
     /** Decrypts an item to [dest] (written under a hidden name first, so no gallery shows it half done). */

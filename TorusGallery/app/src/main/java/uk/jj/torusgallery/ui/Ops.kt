@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CreateNewFolder
@@ -202,21 +204,18 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
     fun shareSafe(files: List<File>) {
         if (files.isEmpty() || busy != null) return
         scope.launch {
-            val policy = Prefs.policy
             val ready = ArrayList<File>()
             var skipped = 0
             withContext(Dispatchers.IO) {
                 for ((i, f) in files.withIndex()) {
                     busy = "Getting ready to share… ${i + 1} of ${files.size}"
-                    if (f.isFile && Media.inspect(f, policy).safeUnder(policy)) {
-                        ready.add(f)
-                        continue
-                    }
+                    // Always a fresh copy with a plain name, even of a photo that is clean already: the name and album say things too.
                     val out = try {
-                        Work.forSharing(ctx, Uri.fromFile(f))
+                        Work.forSharing(ctx, Uri.fromFile(f), if (isSharedCopy(ctx, f)) f.parentFile else null)
                     } catch (e: Throwable) {
                         null
                     }
+                    if (isSharedCopy(ctx, f)) f.delete()
                     if (out?.file != null && out.safe) ready.add(out.file) else {
                         out?.file?.delete()
                         skipped++
@@ -256,7 +255,7 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
                         failed++
                         continue
                     }
-                    if (Media.inspect(f, policy).safeUnder(policy)) {
+                    if (Media.inspect(f, policy).safeUnder(policy) && !Work.dateToReset(f)) {
                         already++
                         continue
                     }
@@ -266,7 +265,7 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
                         null
                     }
                     when {
-                        out?.file != null && out.safe -> {
+                        out?.file != null && out.safe && !Work.dateToReset(out.file) -> {
                             made++
                             if (copies) fresh.add(out.file)
                         }
@@ -324,7 +323,8 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
         scope.launch {
             if (files.size > 3) busy = "Saving…"
             val missed = try {
-                withContext(Dispatchers.IO) { uk.jj.torusgallery.data.Meta.save(ctx, files, change) }
+                // One at a time and in the order they were asked for, so a quick second tap is never beaten by the first.
+                withContext(uk.jj.torusgallery.data.Meta.queue) { uk.jj.torusgallery.data.Meta.save(ctx, files, change = change) }
             } finally {
                 if (files.size > 3) busy = null
             }
@@ -360,9 +360,12 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
             Prefs.bump()
             if (done.isEmpty()) say("Nothing was renamed.")
             else say("${plural(done.size)} renamed.") {
-                val n = withContext(Dispatchers.IO) { Store.moveBack(ctx, done) }
+                val back = withContext(Dispatchers.IO) { Store.moveAllBack(ctx, done) }
                 Prefs.bump()
-                say("${plural(n)} given ${if (n == 1) "its old name" else "their old names"} back.")
+                val clash = back.count { it.second.name != it.first.from.name }
+                val n = back.size - clash
+                say("${plural(n)} given ${if (n == 1) "its old name" else "their old names"} back." +
+                    if (clash > 0) " ${plural(clash)} could not have the very same name, because another file has it now." else "")
             }
         }
     }
@@ -394,12 +397,17 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
         scope.launch {
             val made = ArrayList<File>()
             var failed = 0
+            var tooBig = 0
             try {
                 withContext(Dispatchers.IO) {
                     for ((i, f) in files.withIndex()) {
                         busy = "Making copies… ${i + 1} of ${files.size}"
-                        val out = uk.jj.torusgallery.data.Convert.one(ctx, f, format, maxSide, quality)
-                        if (out != null) made.add(out) else failed++
+                        try {
+                            val out = uk.jj.torusgallery.data.Convert.one(ctx, f, format, maxSide, quality)
+                            if (out != null) made.add(out) else failed++
+                        } catch (_: uk.jj.torusgallery.data.Convert.TooBig) {
+                            tooBig++
+                        }
                     }
                 }
             } finally {
@@ -410,7 +418,8 @@ class PhotoOps(private val ctx: Context, private val scope: CoroutineScope) {
                 Store.scan(ctx, made)
                 Prefs.bump()
             }
-            val gone = if (failed > 0) " ${plural(failed)} could not be done." else ""
+            val gone = (if (failed > 0) " ${plural(failed)} could not be done." else "") +
+                if (tooBig > 0) " ${plural(tooBig)} ${if (tooBig == 1) "is" else "are"} too big to convert at that size on this phone, so no smaller copy was made without asking. Choose a longest side of 3840 or less for ${if (tooBig == 1) "it" else "them"}." else ""
             if (made.isEmpty()) say("No copies were made.$gone")
             else say("${plural(made.size, "copy", "copies")} made, beside the originals.$gone") {
                 withContext(Dispatchers.IO) { Store.toBin(ctx, made) }
@@ -498,7 +507,7 @@ fun OpsHost(ops: PhotoOps) {
 
     ops.shareAsk?.let { files ->
         ModalBottomSheet(onDismissRequest = { ops.shareAsk = null }) {
-            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp)) {
                 Text("Share ${plural(files.size)}", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -566,7 +575,7 @@ fun OpsHost(ops: PhotoOps) {
             selectUpTo = file.name.lastIndexOf('.').let { if (it > 0) it else file.name.length },
             onDismiss = { ops.renameAsk = null },
             onSubmit = { typed ->
-                val r = Store.rename(ctx, file, typed)
+                val r = withContext(Dispatchers.IO) { Store.rename(ctx, file, typed) }
                 if (r.isSuccess) {
                     Prefs.bump()
                     null
@@ -638,7 +647,7 @@ fun AlbumPickerSheet(req: PickRequest, onDismiss: () -> Unit) {
             confirmLabel = "Create",
             onDismiss = { naming = false },
             onSubmit = { typed ->
-                val r = Store.createAlbum(Store.albumsRoot, typed)
+                val r = withContext(Dispatchers.IO) { Store.createAlbum(Store.albumsRoot, typed) }
                 val dir = r.getOrNull()
                 if (dir != null) {
                     onDismiss()

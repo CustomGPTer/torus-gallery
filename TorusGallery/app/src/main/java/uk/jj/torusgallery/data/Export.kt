@@ -90,6 +90,40 @@ object Export {
         ExifInterface.ORIENTATION_NORMAL
     }
 
+    /** The phone's own lettering, which knows every script the phone can show. */
+    private object PhoneInk : uk.jj.torusgallery.core.PdfInk {
+        private fun paint(size: Float, bold: Boolean) = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = if (bold) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+            textSize = size * uk.jj.torusgallery.core.PdfInk.SCALE
+        }
+
+        override fun width(s: String, size: Float, bold: Boolean) = paint(size, bold).measureText(s) / uk.jj.torusgallery.core.PdfInk.SCALE
+
+        override fun room(s: String, size: Float, bold: Boolean, maxWidth: Float): Int {
+            val n = paint(size, bold).breakText(s, true, maxWidth * uk.jj.torusgallery.core.PdfInk.SCALE, null)
+            return if (n in 1 until s.length && s[n].isLowSurrogate()) n - 1 else n
+        }
+
+        override fun draw(s: String, size: Float, bold: Boolean, grey: Boolean): PdfImage? {
+            val k = uk.jj.torusgallery.core.PdfInk.SCALE
+            val p = paint(size, bold)
+            p.color = if (grey) android.graphics.Color.rgb(107, 107, 107) else android.graphics.Color.rgb(26, 26, 26)
+            val w = Math.ceil(p.measureText(s).toDouble()).toInt().coerceIn(1, 6000)
+            val h = Math.ceil((size * k * (1.1f + uk.jj.torusgallery.core.PdfInk.BELOW)).toDouble()).toInt()
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            return try {
+                val c = android.graphics.Canvas(bmp)
+                c.drawColor(android.graphics.Color.WHITE)
+                c.drawText(s, 0f, h - size * k * uk.jj.torusgallery.core.PdfInk.BELOW, p)
+                val bytes = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, bytes)
+                PdfImage(bytes.toByteArray(), w, h)
+            } finally {
+                bmp.recycle()
+            }
+        }
+    }
+
     /**
      * Makes a photo report: A4, two photos to a page, each with its name,
      * date, tags and note. Videos are left out. Saved in Documents/Torus Gallery.
@@ -100,7 +134,7 @@ object Export {
         if (photos.isEmpty()) return null
         val entries = photos.map { m ->
             val meta = Meta.of(m.path)
-            val stars = if (meta.rating > 0) listOf("★".repeat(meta.rating)) else emptyList()
+            val stars = if (meta.rating > 0) listOf("${meta.rating}/5 stars") else emptyList()
             PdfEntry(m.name, niceDate(m.time), meta.tags + stars, meta.note)
         }
         val day = SimpleDateFormat("d MMM yyyy", Locale.UK)
@@ -116,7 +150,7 @@ object Export {
         val out = uniqueIn(dir, Naming.filePrefix(title) + "_report_" + fileStamp() + ".pdf")
         return try {
             BufferedOutputStream(FileOutputStream(out)).use { os ->
-                PdfWriter(os).write(title, subtitle, entries) { i ->
+                PdfWriter(os).write(title, subtitle, entries, PhoneInk) { i ->
                     progress(i + 1)
                     val bmp = loadScaled(photos[i].file, 1600) ?: return@write null
                     val bytes = ByteArrayOutputStream()

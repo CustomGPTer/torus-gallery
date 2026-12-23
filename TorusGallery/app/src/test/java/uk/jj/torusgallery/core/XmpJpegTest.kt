@@ -54,6 +54,14 @@ class XmpJpegTest {
         assertArrayEquals(body(src), body(out))
     }
 
+    @Test fun spacesSomebodyTypedAreKept() {
+        val gap = " ".repeat(60)
+        val x = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:a="http://ns.example.com/a/"><a:Table>one${gap}two</a:Table></rdf:Description></rdf:RDF></x:xmpmeta>""" +
+            "\n" + " ".repeat(2000) + "\n<?xpacket end=\"w\"?>"
+        val out = XmpJpeg.merge(x, listOf("site"), "note")!!
+        assertTrue(out.contains("one${gap}two"))
+    }
+
     @Test fun keepsWhatTheCameraWrote() {
         val src = resource("camera_xmp.jpg")
         val out = tmp.newFile("out.jpg")

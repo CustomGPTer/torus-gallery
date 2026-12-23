@@ -312,6 +312,52 @@ class PrivateTest {
         assertEquals(Unlock.Ok, Private.unlock("650318".toCharArray()))
     }
 
+    @Test fun aBackupMadeRightAfterRestoringCanBeRestoredAgain() {
+        Private.create("PIN", "482915".toCharArray())
+        val a = photo("first.jpg")
+        val want = a.readBytes()
+        Private.add(listOf(Intake.ofItem(MediaItem.of(a))))
+        val one = ByteArrayOutputStream().also { Private.backupTo(it, "backup password".toCharArray()) }.toByteArray()
+
+        Private.deleteAll()
+        val chip2 = FakeChip()
+        Private.binderFactory = { chip2 }
+        val mk = Private.restoreFrom(ByteArrayInputStream(one), "backup password".toCharArray(), one.size.toLong())
+        Private.create("PIN", "650318".toCharArray(), mk)
+        // The screen clears its own copy of the key once it is done with it.
+        mk.fill(0)
+        val b = photo("second.jpg", seed = 9)
+        val wantB = b.readBytes()
+        Private.add(listOf(Intake.ofItem(MediaItem.of(b))))
+        val two = ByteArrayOutputStream().also { out -> Private.backupTo(out, "another password".toCharArray(), reopen = { ByteArrayInputStream(out.toByteArray()) }) }.toByteArray()
+        Private.lock()
+        assertEquals(Unlock.Ok, Private.unlock("650318".toCharArray()))
+
+        Private.deleteAll()
+        val chip3 = FakeChip()
+        Private.binderFactory = { chip3 }
+        val mk2 = Private.restoreFrom(ByteArrayInputStream(two), "another password".toCharArray(), two.size.toLong())
+        Private.create("PIN", "111222".toCharArray(), mk2)
+        val items = Private.index.value.items.associateBy { it.name }
+        assertArrayEquals(want, Private.openStream(items["first.jpg"]!!.id).use { it.readBytes() })
+        assertArrayEquals(wantB, Private.openStream(items["second.jpg"]!!.id).use { it.readBytes() })
+    }
+
+    @Test fun lockingPartWayThroughNeverLeavesABrokenBackupThatLooksWhole() {
+        Private.create("PIN", "482915".toCharArray())
+        for (i in 0 until 4) Private.add(listOf(Intake.ofItem(MediaItem.of(photo("p$i.jpg", seed = i)))))
+        val out = ByteArrayOutputStream()
+        val done = runCatching { Private.backupTo(out, "backup password".toCharArray(), progress = { d, _ -> if (d > 0) Private.lock() }) }
+        if (done.isSuccess) {
+            // Finished from its own copy of the key: then every photo is in it.
+            Private.deleteAll()
+            val file = out.toByteArray()
+            val mk = Private.restoreFrom(ByteArrayInputStream(file), "backup password".toCharArray(), file.size.toLong())
+            Private.create("PIN", "650318".toCharArray(), mk)
+            assertEquals(4, Private.index.value.items.size)
+        }
+    }
+
     @Test fun deletingItAllLeavesNothing() {
         Private.create("PIN", "482915".toCharArray())
         Private.add(listOf(Intake.ofItem(MediaItem.of(photo("a.jpg")))))

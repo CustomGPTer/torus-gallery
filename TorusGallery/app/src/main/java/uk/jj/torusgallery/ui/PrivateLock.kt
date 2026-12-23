@@ -67,6 +67,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -124,9 +125,10 @@ fun PrivateScreenMark() {
 @Composable
 private fun PrivateSetup(pad: PaddingValues) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     var step by rememberSaveable { mutableStateOf("intro") }
-    var restoredKey by remember { mutableStateOf<ByteArray?>(null) }
+    val restoredKey = PrivateUi.restoredKey
+    // Unpacked from a backup and waiting for its new PIN, even if this screen was closed and opened again.
+    LaunchedEffect(restoredKey) { if (restoredKey != null) step = "secret" }
     var restoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
 
     val pickBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -151,7 +153,7 @@ private fun PrivateSetup(pad: PaddingValues) {
             withContext(Dispatchers.Default) {
                 val code = Private.create(method, secret, restoredKey)
                 restoredKey?.fill(0)
-                restoredKey = null
+                PrivateUi.restoredKey = null
                 PrivateUi.offerBioAfterCode = true
                 PrivatePrefs.updateCodePending(true)
                 PrivateUi.newCode = code
@@ -168,14 +170,14 @@ private fun PrivateSetup(pad: PaddingValues) {
             onDismiss = { restoreUri = null },
         ) { pw ->
             restoreUri = null
-            scope.launch {
-                PrivateUi.busy = "Opening the backup…"
+            val app = ctx.applicationContext
+            PrivateUi.work("Opening the backup…") { progress ->
                 val r = withContext(Dispatchers.IO) {
                     try {
-                        val total = ctx.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
-                        val key = ctx.contentResolver.openInputStream(uri)!!.use { inp ->
+                        val total = app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+                        val key = app.contentResolver.openInputStream(uri)!!.use { inp ->
                             Private.restoreFrom(inp, pw, total) { done, all ->
-                                if (all > 0) PrivateUi.busy = "Restoring… ${(done * 100 / all).coerceIn(0, 100)}%"
+                                if (all > 0) progress("Restoring… ${(done * 100 / all).coerceIn(0, 100)}%")
                             }
                         }
                         Result.success(key)
@@ -185,8 +187,7 @@ private fun PrivateSetup(pad: PaddingValues) {
                         pw.fill('\u0000')
                     }
                 }
-                PrivateUi.busy = null
-                r.onSuccess { restoredKey = it; step = "secret" }
+                r.onSuccess { PrivateUi.restoredKey?.fill(0); PrivateUi.restoredKey = it; step = "secret" }
                 r.onFailure { PrivateUi.say(it.message ?: "The backup could not be opened.") }
             }
         }
@@ -389,15 +390,23 @@ private fun RecoveryCodePage(pad: PaddingValues, code: String, firstTime: Boolea
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(18.dp)),
         ) {
-            Text(
-                code,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 19.sp,
-                maxLines = 1,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(vertical = 22.dp, horizontal = 12.dp).fillMaxWidth(),
-            )
+            // Four groups that move to the next line whole, so none of it is ever cut off on a narrow screen or in large text.
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(vertical = 22.dp, horizontal = 12.dp).fillMaxWidth().testTag("recovery-code"),
+            ) {
+                val groups = code.split('-')
+                groups.forEachIndexed { i, g ->
+                    Text(
+                        if (i < groups.size - 1) "$g-" else g,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(18.dp))
         Row(
@@ -497,7 +506,9 @@ private fun PrivateUnlock(pad: PaddingValues) {
     var checking by remember { mutableStateOf(false) }
     var waitMs by remember { mutableLongStateOf(Private.remainingWaitMs()) }
     var recovery by remember { mutableStateOf(false) }
-    val bio = remember { Private.bioAllowedNow && Bio.available(ctx) }
+    val bio = remember(Private.real.rev, waitMs == 0L) { Private.bioAllowedNow && Bio.available(ctx) }
+    // Both ways of typing are always on offer, whichever is in use, so nothing here hints at a decoy.
+    var letters by remember { mutableStateOf(method != "PIN") }
 
     LaunchedEffect(waitMs > 0) {
         while (waitMs > 0) {
@@ -508,8 +519,12 @@ private fun PrivateUnlock(pad: PaddingValues) {
 
     fun tryBio() {
         val a = activity ?: return
-        val slot = Private.real.keyFile?.bio ?: return
-        val cipher = Bio.unlockCipher(slot)
+        val slot = Private.real.keyFile?.bio
+        if (slot == null) { error = "Fingerprint unlock is switched off. Use your ${word(method)}."; return }
+        val cipher = try { Bio.unlockCipher(slot) } catch (_: Exception) {
+            error = "The fingerprint sensor did not answer. Try again, or use your ${word(method)}."
+            return
+        }
         if (cipher == null) {
             error = "Fingerprints on the phone have changed, so fingerprint unlock was switched off. Use your ${word(method)}."
             Private.disableBio()
@@ -586,7 +601,7 @@ private fun PrivateUnlock(pad: PaddingValues) {
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(20.dp))
-        if (method == "PIN") {
+        if (!letters) {
             PinDots(typed.length)
             Spacer(Modifier.height(14.dp))
             PinPad(
@@ -596,7 +611,7 @@ private fun PrivateUnlock(pad: PaddingValues) {
                 onOk = { submit() },
             )
         } else {
-            PasswordBox(typed, { typed = it; error = null }, "Password", enabled = waitMs == 0L && !checking) { submit() }
+            PasswordBox(typed, { typed = it; error = null }, if (method == "PIN") "PIN or password" else "Password", enabled = waitMs == 0L && !checking) { submit() }
             Spacer(Modifier.height(14.dp))
             Button(onClick = { submit() }, enabled = waitMs == 0L && !checking, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Open") }
         }
@@ -619,6 +634,7 @@ private fun PrivateUnlock(pad: PaddingValues) {
             }
             TextButton(onClick = { recovery = true }) { Text("Forgot it?") }
         }
+        TextButton(onClick = { letters = !letters; typed = ""; error = null }, enabled = !checking) { Text(if (letters) "Use the number pad" else "Use the keyboard") }
     }
 
 }

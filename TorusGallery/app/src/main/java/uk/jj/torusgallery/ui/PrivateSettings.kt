@@ -67,7 +67,6 @@ fun PrivateSettingsScreen(nav: Nav) {
     PrivateScreenMark()
     val ctx = LocalContext.current
     val activity = LocalActivity.current
-    val scope = rememberCoroutineScope()
     val idx by Private.index.collectAsState()
     val decoy = Private.decoyOpen
     var idleAsk by remember { mutableStateOf(false) }
@@ -82,36 +81,50 @@ fun PrivateSettingsScreen(nav: Nav) {
     val rooted = remember { RootCheck.rooted() }
     val strongBox = remember { try { KeystoreBinder(ctx).inStrongBox() } catch (_: Exception) { false } }
 
+    // The phone can take the camera away again at any time, so this is looked at every time the screen comes back.
+    var cameraOk by remember { mutableStateOf(IntruderCam.allowed(ctx)) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        cameraOk = IntruderCam.allowed(ctx)
+        onPauseOrDispose { }
+    }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         PrivatePrefs.updateIntruderPhoto(ok)
-        if (!ok) PrivateUi.say("Without the camera, the break-in log still records each wrong try, just without a photo.")
+        cameraOk = ok
+        if (!ok) PrivateUi.say("Without the camera, the break-in log still records each wrong try, just without a photo. If the phone did not ask, allow Camera for Torus Gallery in the phone's own settings, under Apps.")
     }
     val saveBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val pw = backupPw
         backupPw = null
         if (uri == null || pw == null) { pw?.fill('\u0000'); return@rememberLauncherForActivityResult }
-        scope.launch {
-            PrivateUi.busy = "Backing up…"
-            val ok = withContext(Dispatchers.IO) {
-                try {
-                    ctx.contentResolver.openOutputStream(uri, "w")!!.use { out ->
-                        Private.backupTo(out, pw) { done, all -> PrivateUi.busy = "Backing up…  ${(done * 100 / all).coerceIn(0, 100)}%" }
-                    }
-                    true
-                } catch (e: Exception) {
-                    false
-                } finally {
-                    pw.fill('\u0000')
+        val app = ctx.applicationContext
+        val started = PrivateUi.work("Backing up…") { progress ->
+            val r = withContext(Dispatchers.IO) {
+                val cr = app.contentResolver
+                val r = runCatching {
+                    Private.backupTo(
+                        cr.openOutputStream(uri, "wt") ?: throw java.io.IOException("Not opened"), pw,
+                        { done, all -> val p = (done * 100 / all).coerceIn(0, 100); progress(if (p >= 100) "Checking the backup…" else "Backing up…  $p%") },
+                    ) { cr.openInputStream(uri) ?: throw java.io.IOException("Not opened") }
                 }
+                pw.fill('\u0000')
+                // A backup that did not finish is no use, and must not be mistaken for one that did.
+                if (r.isFailure) try { android.provider.DocumentsContract.deleteDocument(cr, uri) } catch (_: Exception) {}
+                r
             }
-            PrivateUi.busy = null
+            val left = r.getOrNull()?.left.orEmpty()
             PrivateUi.say(
-                if (ok) "Backup saved. Keep the file somewhere off this phone too (a computer, a USB stick or a cloud drive): it is encrypted, " +
-                    "and opens only with the backup password.\n\nTo restore on a new phone: install Torus Gallery, open Private and choose " +
-                    "Restore from a backup file."
-                else "The backup could not be saved. Nothing was changed.",
+                when {
+                    r.isFailure -> (if (Private.isOpen) "The backup could not be saved." else "The Private album locked before the backup was finished, so it was not saved.") +
+                        " Nothing inside was changed. If a file was left behind, do not rely on it."
+                    left.isNotEmpty() -> "The backup is incomplete. ${plural(left.size)} could not be read, because the phone's copy is damaged or missing, and ${if (left.size == 1) "is" else "are"} not in it: " +
+                        left.take(5).joinToString(", ") + (if (left.size > 5) "…" else "") + ".\n\nEverything else was saved and checked. Keep any earlier backup: it may still hold ${if (left.size == 1) "it" else "them"}."
+                    else -> "Backup saved and checked. Keep the file somewhere off this phone too (a computer, a USB stick or a cloud drive): it is encrypted, " +
+                        "and opens only with the backup password.\n\nTo restore on a new phone: install Torus Gallery, open Private and choose " +
+                        "Restore from a backup file."
+                },
             )
         }
+        if (!started) pw.fill('\u0000')
     }
 
     Page(title = "Private album settings", nav = nav) { pad ->
@@ -123,7 +136,7 @@ fun PrivateSettingsScreen(nav: Nav) {
                 onClick = { nav.push(Screen.PrivateSecret("change")) },
             )
             if (!decoy) {
-                val bioOn = remember(bioTick) { Private.hasBio }
+                val bioOn = remember(bioTick, Private.real.rev) { Private.hasBio }
                 if (Bio.available(ctx) || bioOn) {
                     SwitchRow(
                         title = "Fingerprint",
@@ -165,8 +178,9 @@ fun PrivateSettingsScreen(nav: Nav) {
                 if (Private.hasDecoy) SettingRow(title = "Remove the decoy", detail = "Deletes the decoy album and its PIN.", onClick = { askRemoveDecoy = true })
                 SwitchRow(
                     title = "Break-in photo",
-                    detail = "After a wrong PIN or password, take one picture with the front camera and keep it in the break-in log.",
-                    checked = PrivatePrefs.intruderPhoto,
+                    detail = if (PrivatePrefs.intruderPhoto && !cameraOk) "Not working: the phone has taken the camera away from Torus Gallery. Wrong tries are still written down. Tap to allow the camera again."
+                    else "After a wrong PIN or password, take one picture with the front camera and keep it in the break-in log.",
+                    checked = PrivatePrefs.intruderPhoto && cameraOk,
                 ) { on ->
                     if (on && !IntruderCam.allowed(ctx)) camera.launch(Manifest.permission.CAMERA)
                     else PrivatePrefs.updateIntruderPhoto(on)
@@ -253,8 +267,8 @@ fun PrivateSettingsScreen(nav: Nav) {
     if (askBackupPw) {
         BackupPasswordDialog(
             title = "Choose a backup password",
-            text = "The backup file opens only with this password. It can be the same as your ${word(Private.method)} or different, " +
-                "but nobody can reset it, so write it down with your recovery code.",
+            text = "The backup file opens only with this password, which needs at least ${Private.MIN_PASSWORD} characters. " +
+                "Nobody can reset it, so write it down with your recovery code.",
             confirmTwice = true,
             onDismiss = { askBackupPw = false },
         ) { pw ->
@@ -270,19 +284,7 @@ fun PrivateSettingsScreen(nav: Nav) {
             text = "The code you wrote down before will stop working straight away.",
             confirmLabel = "Make a new one",
             onDismiss = { askNewCode = false },
-            onConfirm = {
-                scope.launch {
-                    PrivateUi.busy = "Making a new code…"
-                    val code = withContext(Dispatchers.Default) { try { Private.newRecoveryCode() } catch (_: Exception) { null } }
-                    PrivateUi.busy = null
-                    if (code != null) {
-                        PrivateUi.offerBioAfterCode = false
-                        PrivatePrefs.updateCodePending(true)
-                        PrivateUi.newCode = code
-                        PrivateUi.goTick++
-                    }
-                }
-            },
+            onConfirm = { makeNewCode() },
         )
     }
     if (askRemoveDecoy) {
@@ -292,10 +294,10 @@ fun PrivateSettingsScreen(nav: Nav) {
             confirmLabel = "Remove",
             destructive = true,
             onDismiss = { askRemoveDecoy = false },
-            onConfirm = { Private.removeDecoy() },
+            onConfirm = { PrivateUi.work("Removing the decoy…") { withContext(Dispatchers.IO) { Private.removeDecoy() } } },
         )
     }
-    if (askDelete) DeleteAllDialog(onDismiss = { askDelete = false }) { Private.deleteAll(); PrivateUi.goTick++ }
+    if (askDelete) DeleteAllDialog(onDismiss = { askDelete = false }) { PrivateUi.work("Deleting…") { withContext(Dispatchers.IO) { Private.deleteAll() }; PrivateUi.goTick++ } }
 }
 
 @Composable
@@ -382,7 +384,7 @@ fun PrivateLogScreen(nav: Nav) {
     var askClear by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         entries = withContext(Dispatchers.IO) { Private.readIntruders() }
-        PrivatePrefs.updateSeen(Private.intruderCount())
+        Private.markIntrudersSeen()
     }
     Page(
         title = "Break-in log",

@@ -56,7 +56,7 @@ object AutoStamp {
     fun apply(ctx: Context, file: File): Result {
         if (!on) return Result.SKIPPED
         return try {
-            stamp(ctx, file, Prefs.autoStampTime, Prefs.autoStampCoords, DateFormat.is24HourFormat(ctx))
+            Store.changing(file) { stamp(ctx, file, Prefs.autoStampTime, Prefs.autoStampCoords, DateFormat.is24HourFormat(ctx)) }
         } catch (_: Throwable) {
             Result.FAILED
         }

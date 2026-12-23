@@ -126,15 +126,17 @@ object Bio {
 
     fun slotFrom(cipher: Cipher, mk: ByteArray): BioSlot = BioSlot(cipher.iv.b64(), cipher.doFinal(mk).b64())
 
-    /** Null when fingerprints were added or removed since it was switched on; it must then be set up again. */
+    /**
+     * Null when fingerprints were added or removed since it was switched on (or its key has gone); it must then be set up
+     * again. Any other trouble is thrown, because it may well work on the next try.
+     */
+    @Throws(Exception::class)
     fun unlockCipher(slot: BioSlot): Cipher? = try {
         val key = keyStore().getKey(BIO_ALIAS, null) as? SecretKey
         if (key == null) null else Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, slot.iv.unb64()))
         }
     } catch (_: KeyPermanentlyInvalidatedException) {
-        null
-    } catch (_: Exception) {
         null
     }
 

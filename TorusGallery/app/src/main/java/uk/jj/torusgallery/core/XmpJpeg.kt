@@ -329,8 +329,12 @@ object XmpJpeg {
         if (close < 0) return null
         x = x.substring(0, close) + own.trimStart('\n').let { if (it.isEmpty()) "" else it + "\n" } + x.substring(close)
         if (x.toByteArray(Charsets.UTF_8).size > MAX_XMP) {
-            // Cameras leave a run of blank padding at the end for this purpose.
-            x = Regex("[ \\t\\r\\n]{40,}").replace(x, "\n")
+            // Cameras leave a run of blank padding at the very end for this purpose. Only that is used: spaces anywhere else are part of what somebody wrote.
+            val end = x.lastIndexOf("<?xpacket end")
+            if (end > 0) {
+                val root = x.lastIndexOf('>', end - 1) + 1
+                if (root > 0 && x.substring(root, end).isBlank()) x = x.substring(0, root) + "\n" + x.substring(end)
+            }
         }
         return x
     }

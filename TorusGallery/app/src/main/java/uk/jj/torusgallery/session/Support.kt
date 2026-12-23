@@ -36,6 +36,8 @@ class SessionResult(
     val failed: Int,
     /** Folder path -> number of shots filed there. */
     val folders: Map<String, Int>,
+    /** Filed, but still holding hidden details that should have come out. */
+    val unclean: List<String> = emptyList(),
 )
 
 object SessionBus {
@@ -155,6 +157,9 @@ object CameraLauncher {
         val i = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
         return i.resolveActivity(ctx.packageManager)?.packageName
     }
+
+    /** Whether there is a camera app to open at all. */
+    fun available(ctx: Context): Boolean = cameraPackage(ctx) != null
 
     fun launch(ctx: Context): Boolean {
         val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED

@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uk.jj.torusgallery.core.Timeline
 import uk.jj.torusgallery.data.Backup
@@ -65,23 +66,47 @@ fun BackupScreen(nav: Nav) {
     val ctx = LocalContext.current
     val ops = LocalOps.current
     val tick = Prefs.changeTick
+    val metaTick = Meta.tick
+    val favs = Favs.count
+    // What is in the bin does not go into a backup.
+    val kept = remember(metaTick, favs) {
+        val bin = Store.binDir.path + "/"
+        Favs.all().count { !it.startsWith(bin) } to Meta.all().count { !it.key.startsWith(bin) }
+    }
     var files by remember { mutableStateOf<List<File>>(emptyList()) }
     LaunchedEffect(tick) { files = withContext(Dispatchers.IO) { Backup.found() } }
-    /** The text of a backup waiting for the "restore this?" question, and where it came from. */
-    var asking by remember { mutableStateOf<Pair<String, String>?>(null) }
+    /** A backup waiting for the "restore this?" question, and where it came from. */
+    var asking by remember { mutableStateOf<Pair<String, Backup.Loaded>?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var reading by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    fun offer(name: String, text: String?) {
-        if (text == null || Backup.summary(text) == null) ops.say("That is not a Torus Gallery backup file.") else asking = name to text
+    /** Read off the main thread, once, and never more than a real backup could hold. */
+    fun offer(name: String, open: () -> java.io.InputStream?) {
+        if (reading != null) return
+        reading = scope.launch {
+            try {
+                val got = kotlinx.coroutines.runInterruptible(Dispatchers.IO) { open()?.use { Backup.open(it) } }
+                if (got == null) ops.say("That is not a Torus Gallery backup file.") else asking = name to got
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Backup.TooBig) {
+                ops.say(e.message ?: "That file is too big.")
+            } catch (e: Throwable) {
+                ops.say("That file could not be read.")
+            } finally {
+                reading = null
+            }
+        }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val text = try {
-                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-            } catch (e: Exception) {
-                null
-            }
-            offer("the file you chose", text)
-        }
+        if (uri != null) offer("the file you chose") { ctx.contentResolver.openInputStream(uri) }
+    }
+    if (reading != null) {
+        AlertDialog(
+            onDismissRequest = { },
+            text = { Text("Reading the backup…") },
+            confirmButton = { TextButton(onClick = { reading?.cancel(); reading = null }) { Text("Cancel") } },
+        )
     }
 
     Page("Backup", nav) { pad ->
@@ -94,7 +119,7 @@ fun BackupScreen(nav: Nav) {
             SectionTitle("Make a backup")
             SettingRow(
                 title = "Save a backup now",
-                detail = "${plural(Favs.count, "favourite")}, ${plural(Meta.count, "tagged or rated photo")} and your settings. " +
+                detail = "${plural(kept.first, "favourite")}, ${plural(kept.second, "tagged or rated photo")} and your settings. " +
                     "Saved in Documents/Torus Gallery. The app lock is left out, so a backup can never lock you out.",
                 icon = Icons.Outlined.Save,
                 onClick = {
@@ -110,7 +135,7 @@ fun BackupScreen(nav: Nav) {
             SectionTitle("Restore")
             Para(
                 "Restoring adds to what is here and takes nothing away. A photo is matched by its folder and name; one that " +
-                    "has moved is matched by name if only one photo has that name."
+                    "has moved is matched by what is in it, so another photo with the same name is never mistaken for it."
             )
             if (files.isEmpty()) Para("No backup files were found in Documents/Torus Gallery or Download.")
             for (f in files.take(8)) {
@@ -118,7 +143,7 @@ fun BackupScreen(nav: Nav) {
                     title = "Backup made " + SimpleDateFormat("d MMM yyyy, HH:mm", Locale.UK).format(Date(f.lastModified())),
                     detail = f.name + "\n" + Timeline.sizeText(f.length()) + "  ·  " + Store.shortPath(f.parent ?: ""),
                     icon = Icons.Outlined.Restore,
-                    onClick = { offer(f.name, try { f.readText() } catch (e: Exception) { null }) },
+                    onClick = { offer(f.name) { f.inputStream() } },
                 )
             }
             SettingRow(
@@ -130,9 +155,10 @@ fun BackupScreen(nav: Nav) {
         }
     }
 
-    asking?.let { (name, text) ->
-        val s = Backup.summary(text) ?: return@let
-        var withSettings by remember(text) { mutableStateOf(true) }
+    asking?.let { (name, loaded) ->
+        val s = loaded.summary
+        var withSettings by remember(loaded) { mutableStateOf(true) }
+        var byName by remember(loaded) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { asking = null },
             title = { Text("Restore this backup?") },
@@ -148,20 +174,32 @@ fun BackupScreen(nav: Nav) {
                         Checkbox(checked = withSettings, onCheckedChange = { withSettings = it })
                         Text("Also restore the settings, pinned and hidden albums and covers", style = MaterialTheme.typography.bodyMedium)
                     }
+                    if (!s.byContents) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 6.dp)) {
+                        Checkbox(checked = byName, onCheckedChange = { byName = it })
+                        Text(
+                            "This backup is from an older version. Also match photos that have moved by name alone. " +
+                                "A different photo with the same name would get the wrong notes.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     asking = null
                     val settings = withSettings
+                    val names = byName
                     ops.work("Restoring…") {
-                        val r = Backup.restore(ctx, text, Library.all, settings)
+                        val r = Backup.restore(ctx, loaded, Library.all, settings, names)
                         withContext(Dispatchers.Main) {
                             if (settings) Library.refilter()
                             ops.notice = if (r == null) "That backup could not be read." else buildString {
                                 append("Restored from $name: ${plural(r.favourites, "favourite")}, ${plural(r.tagged, "tagged or rated photo")}")
-                                if (settings) append(", ${plural(r.settings, "setting")}")
+                                if (settings && r.settings >= 0) append(", ${plural(r.settings, "setting")}")
                                 append(".")
+                                if (r.settings < 0) append(" The settings in it are damaged, so yours were left as they are.")
+                                if (r.unsure > 0) append(" ${plural(r.unsure, "entry", "entries")} skipped because a photo has the same name but may not be the same photo.")
+                                if (r.notInFile > 0) append(" ${plural(r.notInFile, "photo")} could not have the notes written into the file, so those are kept in Torus Gallery only.")
                                 if (r.missing > 0) append(" ${plural(r.missing, "entry", "entries")} skipped because the photo is not on this phone.")
                             }
                         }

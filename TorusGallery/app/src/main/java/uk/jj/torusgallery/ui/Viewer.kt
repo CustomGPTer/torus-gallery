@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -201,6 +202,9 @@ fun ViewerScreen(source: Source, startPath: String, nav: Nav) {
         motionFile = null
         if (!current.isVideo && Naming.isJpegName(current.name)) motion = withContext(Dispatchers.IO) { Motion.clip(current.file) }
     }
+    // Getting the clip out can take a moment, and by then another photo may be on show.
+    val onShow by androidx.compose.runtime.rememberUpdatedState(current.path)
+    var extracting by remember { mutableStateOf<String?>(null) }
     BackHandler(enabled = motionFile != null) { motionFile = null }
     val pip = Pip.active
 
@@ -332,7 +336,7 @@ fun ViewerScreen(source: Source, startPath: String, nav: Nav) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (safe == true) {
+                if (safe == true && Prefs.showSafePill) {
                     SafePill()
                     Spacer(Modifier.width(4.dp))
                 }
@@ -391,8 +395,12 @@ fun ViewerScreen(source: Source, startPath: String, nav: Nav) {
                         else {
                             val m = motion ?: return@clickable
                             val from = current.file
+                            if (extracting == from.path) return@clickable
+                            extracting = from.path
                             scope.launch {
                                 val made = withContext(Dispatchers.IO) { motionClip(ctx, from, m) }
+                                if (extracting == from.path) extracting = null
+                                if (onShow != from.path) return@launch
                                 if (made != null) motionFile = made else ops.say("The moving part of this photo could not be played.")
                             }
                         }
@@ -418,8 +426,9 @@ fun ViewerScreen(source: Source, startPath: String, nav: Nav) {
                 ViewerAction(Icons.Outlined.Share, "Share") { ops.share(listOf(current.file)) }
                 ViewerAction(
                     if (fav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    if (fav) "Favourite" else "Favourite",
+                    "Favourite",
                     tint = if (fav) Gold else Color.White,
+                    on = fav,
                 ) { ops.favourite(listOf(current.path), !fav) }
                 if (current.isVideo) ViewerAction(Icons.Outlined.ContentCut, "Trim") { nav.push(Screen.Trim(current.path)) }
                 else if (canEdit(current.name, false)) ViewerAction(Icons.Outlined.Edit, "Edit") { nav.push(Screen.Edit(current.path)) }
@@ -436,12 +445,18 @@ fun ViewerScreen(source: Source, startPath: String, nav: Nav) {
 }
 
 @Composable
-private fun ViewerAction(icon: ImageVector, label: String, tint: Color = Color.White, onClick: () -> Unit) {
+private fun ViewerAction(icon: ImageVector, label: String, tint: Color = Color.White, on: Boolean? = null, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 6.dp),
+        modifier = Modifier.clip(RoundedCornerShape(14.dp))
+            .then(
+                // For a switch like Favourite, whether it is on is said out loud as well as shown.
+                if (on == null) Modifier.clickable(onClick = onClick)
+                else Modifier.toggleable(value = on, role = androidx.compose.ui.semantics.Role.Switch, onValueChange = { onClick() })
+            )
+            .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
-        Icon(icon, label, tint = tint, modifier = Modifier.size(24.dp))
+        Icon(icon, null, tint = tint, modifier = Modifier.size(24.dp))
         Spacer(Modifier.height(3.dp))
         Text(label, color = Color.White.copy(alpha = 0.8f), style = MaterialTheme.typography.labelSmall)
     }
@@ -600,6 +615,10 @@ fun VideoPlayer(
     var loop by remember { mutableStateOf(Prefs.loopVideos || loopAlways) }
     var muted by remember { mutableStateOf(Prefs.startMuted) }
     var scrubbing by remember { mutableStateOf(false) }
+    /** The frame last stepped to: its exact time in the file, and the player's position for it. */
+    var frameAtUs by remember(uri) { mutableLongStateOf(-1L) }
+    var frameAtMs by remember(uri) { mutableLongStateOf(-1L) }
+    var stepping by remember(uri) { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
 
     val player = remember(uri) {
@@ -762,7 +781,8 @@ fun VideoPlayer(
                             tint = Color.White,
                         )
                     }
-                    if (frameFrom != null && ops != null && activity != null) {
+                    // Only the app's own main screen can shrink to a small window; the one opened from another app cannot.
+                    if (frameFrom != null && ops != null && activity is MainActivity) {
                         // Carries on playing in a small window over other apps.
                         IconButton(onClick = {
                             try {
@@ -777,19 +797,28 @@ fun VideoPlayer(
                     }
                     if (frameFrom != null && ops != null && !playing) {
                         // One frame at a time while paused, to land on exactly the picture wanted.
-                        val frameMs by produceState(33L, frameFrom) { value = withContext(Dispatchers.IO) { frameStepMs(frameFrom) } }
-                        IconButton(onClick = {
-                            player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
-                            player.seekTo((player.currentPosition - frameMs).coerceAtLeast(0))
-                        }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Back one frame", tint = Color.White) }
-                        IconButton(onClick = {
-                            player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
-                            player.seekTo((player.currentPosition + frameMs).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE))
-                        }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "On one frame", tint = Color.White) }
+                        // It goes by the frames that are really in the file, so nothing adds up to being out after a hundred of them.
+                        fun step(by: Int) {
+                            if (stepping) return
+                            stepping = true
+                            val from = if (player.currentPosition == frameAtMs) frameAtUs else -1L
+                            val pos = player.currentPosition
+                            scope.launch {
+                                val to = withContext(Dispatchers.IO) { frameBeside(frameFrom, from, pos * 1000, by) }
+                                stepping = false
+                                if (to == null) return@launch
+                                frameAtUs = to
+                                frameAtMs = to / 1000
+                                player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
+                                player.seekTo(frameAtMs)
+                            }
+                        }
+                        IconButton(onClick = { step(-1) }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Back one frame", tint = Color.White) }
+                        IconButton(onClick = { step(1) }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "On one frame", tint = Color.White) }
                     }
                     if (frameFrom != null && ops != null) {
                         IconButton(onClick = {
-                            val at = player.currentPosition
+                            val at = if (player.currentPosition == frameAtMs) frameAtUs else player.currentPosition * 1000
                             player.pause()
                             scope.launch {
                                 val made = withContext(Dispatchers.IO) { saveFrame(frameFrom, at) }
@@ -807,36 +836,49 @@ fun VideoPlayer(
     }
 }
 
-/** How long one frame lasts in [video], in milliseconds (a 30 frames a second clip when it cannot be told). */
-private fun frameStepMs(video: File): Long {
+/**
+ * The time of the frame before or after one, in millionths of a second, from the times written in the video itself. [fromUs] is
+ * the frame on show when that is known exactly; otherwise it is the last one at or before [nearUs]. Null at either end.
+ */
+private fun frameBeside(video: File, fromUs: Long, nearUs: Long, by: Int): Long? {
     val ex = android.media.MediaExtractor()
     try {
         ex.setDataSource(video.absolutePath)
-        for (i in 0 until ex.trackCount) {
-            val f = ex.getTrackFormat(i)
-            if (f.getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true && f.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)) {
-                val fps = try { f.getInteger(android.media.MediaFormat.KEY_FRAME_RATE).toFloat() } catch (_: Exception) { f.getFloat(android.media.MediaFormat.KEY_FRAME_RATE) }
-                if (fps in 1f..480f) return maxOf(1L, (1000f / fps).roundToInt().toLong())
-            }
+        val track = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true } ?: return null
+        ex.selectTrack(track)
+        val at = if (fromUs >= 0) fromUs else nearUs
+        // Frames are stored a little out of order, so the ones around this point are read and sorted: from a key picture before it to well past it.
+        ex.seekTo((at - 1).coerceAtLeast(0), android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        val times = java.util.TreeSet<Long>()
+        var past = 0
+        while (past < 24) {
+            val t = ex.sampleTime
+            if (t < 0) break
+            times.add(t)
+            if (t > at) past++
+            if (!ex.advance()) break
         }
+        val here = times.floor(at) ?: times.firstOrNull() ?: return null
+        return if (by > 0) times.higher(here) else times.lower(here)
     } catch (_: Exception) {
+        return null
     } finally {
         try { ex.release() } catch (_: Exception) {}
     }
-    return 33L
 }
 
 /**
- * Saves the picture at [atMs] in a video beside it, at the video's full size. As a PNG (the setting's
+ * Saves the picture at [atUs] (millionths of a second) in a video beside it, at the video's full size. As a PNG (the setting's
  * default) every dot is kept exactly as the video decoder made it: nothing is lost a second time. As a
  * JPEG it is much smaller. Null if it could not be done.
  */
-private fun saveFrame(video: File, atMs: Long): File? {
+private fun saveFrame(video: File, atUs: Long): File? {
+    val atMs = atUs / 1000
     val dir = video.parentFile ?: return null
     val r = MediaMetadataRetriever()
     try {
         r.setDataSource(video.absolutePath)
-        val bmp = r.getFrameAtTime(atMs * 1000, MediaMetadataRetriever.OPTION_CLOSEST) ?: return null
+        val bmp = r.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: return null
         val taken = video.lastModified()
         val s = atMs / 1000
         val stamp = String.format(Locale.ROOT, "%02dm%02ds%03d", s / 60, s % 60, atMs % 1000)
@@ -918,7 +960,7 @@ private fun readDetails(item: MediaItem): Details {
             val parts = ArrayList<String>()
             exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0).takeIf { it > 0 }?.let { parts.add("f/" + trim1(it)) }
             exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0).takeIf { it > 0 }?.let {
-                parts.add(if (it < 1) "1/${(1 / it).roundToInt()} s" else trim1(it) + " s")
+                parts.add(shutter(it))
             }
             exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0).takeIf { it > 0 }?.let { parts.add("ISO $it") }
             exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0).takeIf { it > 0 }?.let { parts.add(trim1(it) + " mm") }
@@ -928,6 +970,13 @@ private fun readDetails(item: MediaItem): Details {
     } catch (_: Throwable) {
     }
     return Details(w, h, camera, exposure, lat, lon)
+}
+
+/** "1/125 s" when that is what it is, and a plain "0.8 s" when no such fraction is near enough. */
+internal fun shutter(s: Double): String {
+    if (s >= 1) return trim1(s) + " s"
+    val n = (1 / s).roundToInt().coerceAtLeast(1)
+    return if (n > 1 && kotlin.math.abs(1.0 / n - s) / s < 0.03) "1/$n s" else String.format(Locale.UK, "%.2f", s).trimEnd('0').trimEnd('.') + " s"
 }
 
 private fun trim1(v: Double): String =

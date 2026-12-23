@@ -75,6 +75,17 @@ object Places {
         tick++
     }
 
+    /** Files cleaned a moment ago: a reading that began before then is out of date and is not kept. */
+    private val cleaned = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** A file has had its place taken out of it. Its size and date may be just what they were, so what was read before is dropped here. */
+    fun cleaned(ctx: Context, file: File) {
+        val path = file.path
+        cleaned[path] = System.nanoTime()
+        try { Db.get(ctx.applicationContext).forgetSpot(path) } catch (_: android.database.SQLException) {}
+        post { if (spots.remove(path) != null) tick++ }
+    }
+
     /** Where a file was taken, or null if it does not say (or has not been read since it last changed). */
     fun of(m: MediaItem): Spot? {
         val s = spots[m.path] ?: return null
@@ -158,15 +169,22 @@ object Places {
             }
             withContext(Dispatchers.Main) { running = true }
             val batch = HashMap<String, Spot>()
+            val readAt = HashMap<String, Long>()
+            var stuck = false
             val found = HashMap<String, PhotoMeta>()
             suspend fun flush() {
                 if (batch.isEmpty() && found.isEmpty()) return
-                val copy = HashMap(batch)
+                val copy = HashMap(batch.filterKeys { (cleaned[it] ?: Long.MIN_VALUE) < (readAt[it] ?: 0L) })
                 val metas = HashMap(found)
                 batch.clear()
                 found.clear()
-                Db.get(app).saveSpots(copy)
-                if (metas.isNotEmpty()) Meta.adopt(app, metas)
+                try {
+                    Db.get(app).saveSpots(copy)
+                    if (metas.isNotEmpty()) Meta.adopt(app, metas)
+                } catch (e: android.database.SQLException) {
+                    // The phone cannot save (full, most likely). What was read still shows for now, and is read again another time.
+                    stuck = true
+                }
                 withContext(Dispatchers.Main) {
                     spots.putAll(copy)
                     tick++
@@ -176,12 +194,14 @@ object Places {
                 var last = System.currentTimeMillis()
                 for (m in todo) {
                     ensureActive()
+                    if (stuck) break
+                    readAt[m.path] = System.nanoTime()
                     val at = if (m.isVideo) videoSpot(m.file) else photoSpot(m.file)
                     val s = Spot(m.size, m.mtime, at?.first ?: Double.NaN, at?.second ?: Double.NaN)
                     if (s.located) s.town = g.nearest(s.lat, s.lon)
                     batch[m.path] = s
                     // Tags, a note or stars put into the photo by another program are taken in once, if Torus Gallery has none of its own.
-                    if (!m.isVideo && Naming.isJpegName(m.name) && Meta.of(m.path).isEmpty) {
+                    if (!m.isVideo && Naming.isJpegName(m.name) && Meta.of(m.path).isEmpty && !Meta.wasCleared(m.path)) {
                         val read = try { XmpJpeg.read(m.file) } catch (e: Exception) { null }
                         val stars = try { XmpJpeg.readRating(m.file) } catch (e: Exception) { 0 }
                         if (read != null && (read.first.isNotEmpty() || read.second.isNotBlank()) || stars > 0) {

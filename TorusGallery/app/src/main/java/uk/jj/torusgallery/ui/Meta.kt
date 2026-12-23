@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -78,8 +79,12 @@ fun StarRow(rating: Int, size: Int = 34, tint: Color = Gold, onRate: (Int) -> Un
                 modifier = Modifier
                     .size((size + 10).dp)
                     .clip(CircleShape)
-                    .clickable { onRate(if (n == rating) 0 else n) }
-                    .semantics { contentDescription = if (n == 1) "1 star" else "$n stars" }
+                    // Says which is chosen, and what a tap on that one does.
+                    .clickable(
+                        role = androidx.compose.ui.semantics.Role.RadioButton,
+                        onClickLabel = if (n == rating) "take the stars off" else "choose",
+                    ) { onRate(if (n == rating) 0 else n) }
+                    .semantics { contentDescription = if (n == 1) "1 star" else "$n stars"; this.selected = n == rating }
                     .padding(5.dp),
             )
         }

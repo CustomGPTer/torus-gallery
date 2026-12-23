@@ -99,7 +99,11 @@ sealed interface Screen {
     data object Bin : Screen
     data object Permissions : Screen
     data object Cleanup : Screen
-    class CleanupKind(val kind: uk.jj.torusgallery.data.Cleanup.Kind) : Screen
+    class CleanupKind(val kind: uk.jj.torusgallery.data.Cleanup.Kind) : Screen {
+        /** What is ticked, kept here so that looking at a photo and coming back does not lose it. */
+        var picked by mutableStateOf<Set<String>>(emptySet())
+        var touched by mutableStateOf(false)
+    }
     class Edit(val path: String, val share: Boolean = false) : Screen
     class Slideshow(val paths: List<String>) : Screen
     data object Bursts : Screen
@@ -132,30 +136,101 @@ class Entry(val id: Int, val screen: Screen)
 /** An album of Torus Gallery's own asked for by a widget, waiting for the main screen to open it. */
 internal val openSmart = mutableStateOf<String?>(null)
 
-/** The pile of open screens. Back takes the top one off. */
-class Nav(private val stack: SnapshotStateList<Entry>, private val onEmpty: (() -> Unit)? = null) {
-    private var nextId = 1
+/** The pile of open screens. Back takes the top one off. [onGone] is told of each one that has closed for good, so nothing is kept for it. */
+class Nav(private val stack: SnapshotStateList<Entry>, private val onGone: (Int) -> Unit = {}, private val onEmpty: (() -> Unit)? = null) {
+    // Never a number used before, even by a screen from before the phone closed the app.
+    private var nextId = (stack.maxOfOrNull { it.id } ?: 0) + 1_000
 
     fun push(s: Screen) {
         stack.add(Entry(nextId++, s))
     }
 
     fun back() {
-        if (stack.size > 1) stack.removeAt(stack.size - 1) else onEmpty?.invoke()
+        if (stack.size > 1) onGone(stack.removeAt(stack.size - 1).id) else onEmpty?.invoke()
     }
 
     /** Swaps the screen on top for another (an album that has just been renamed). */
     fun replaceTop(s: Screen) {
-        if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
+        if (stack.isNotEmpty()) onGone(stack.removeAt(stack.size - 1).id)
         push(s)
     }
 
     fun reset() {
+        stack.map { it.id }.forEach(onGone)
         stack.clear()
         push(Screen.Home)
     }
 
     val top: Screen? get() = stack.lastOrNull()?.screen
+}
+
+/**
+ * Where you were, written down in a few words in case the phone closes the app: an album, a photo, a settings page.
+ * Nothing from the Private album is ever in it, nor a list of photos, nor an edit that was not saved.
+ */
+internal object Routes {
+    private fun of(s: Source): String? = when (s) {
+        Source.All -> "all"
+        is Source.Dir -> "dir:" + s.dir
+        is Source.Auto -> "auto:" + s.smart.id
+        is Source.Tag -> "tag:" + s.tag
+        else -> null
+    }
+
+    private fun source(t: String): Source? = when {
+        t == "all" -> Source.All
+        t.startsWith("dir:") -> Source.Dir(t.drop(4))
+        t.startsWith("auto:") -> Smart.byId(t.drop(5))?.let { Source.Auto(it) }
+        t.startsWith("tag:") -> Source.Tag(t.drop(4))
+        else -> null
+    }
+
+    fun write(s: Screen): String? = when (s) {
+        Screen.Home -> "home"
+        is Screen.AlbumView -> of(s.source)?.let { "album\n$it" }
+        is Screen.Viewer -> of(s.source)?.let { "view\n$it\n${s.startPath}" }
+        Screen.Settings -> "settings"
+        is Screen.SettingsPage -> "page\n${s.page}"
+        Screen.Bin -> "bin"
+        Screen.Cleanup -> "cleanup"
+        is Screen.CleanupKind -> "clean\n${s.kind.name}"
+        Screen.Bursts -> "bursts"
+        Screen.Places -> "places"
+        Screen.Backup -> "backup"
+        Screen.People -> "people"
+        is Screen.PersonView -> "person\n${s.id}"
+        else -> null
+    }
+
+    fun read(t: String): Screen? {
+        val p = t.split('\n')
+        return when (p[0]) {
+            "home" -> Screen.Home
+            "album" -> p.getOrNull(1)?.let { source(it) }?.let { Screen.AlbumView(it) }
+            "view" -> p.getOrNull(1)?.let { source(it) }?.let { s -> p.getOrNull(2)?.let { Screen.Viewer(s, it) } }
+            "settings" -> Screen.Settings
+            "page" -> p.getOrNull(1)?.let { Screen.SettingsPage(it) }
+            "bin" -> Screen.Bin
+            "cleanup" -> Screen.Cleanup
+            "clean" -> uk.jj.torusgallery.data.Cleanup.Kind.entries.firstOrNull { it.name == p.getOrNull(1) }?.let { Screen.CleanupKind(it) }
+            "bursts" -> Screen.Bursts
+            "places" -> Screen.Places
+            "backup" -> Screen.Backup
+            "people" -> Screen.People
+            "person" -> p.getOrNull(1)?.toLongOrNull()?.let { Screen.PersonView(it) }
+            else -> null
+        }
+    }
+
+    /** Up to the first screen that is not written down: coming back lands on the last one that is. */
+    val saver = androidx.compose.runtime.saveable.listSaver<SnapshotStateList<Entry>, String>(
+        save = { list -> list.map { e -> write(e.screen)?.let { "${e.id}\n$it" } }.takeWhile { it != null }.map { it!! } },
+        restore = { kept ->
+            mutableStateListOf<Entry>().apply {
+                for (k in kept) add(Entry(k.substringBefore('\n').toIntOrNull() ?: break, read(k.substringAfter('\n')) ?: break))
+            }
+        },
+    )
 }
 
 /**
@@ -186,6 +261,22 @@ object Lock {
 
     fun onStop() {
         leftAt = SystemClock.elapsedRealtime()
+    }
+
+    /** Whether the smaller screens other apps open (choosing a photo, switching album) have to ask first. The same rule as the app itself. */
+    fun needed(): Boolean = Prefs.lockOn &&
+        (!started || locked || (leftAt >= 0 && SystemClock.elapsedRealtime() - leftAt >= Prefs.lockAfter * 1000L))
+
+    /** The fingerprint or PIN was given on one of those screens. */
+    fun passed() {
+        if (leftAt >= 0 || !started) leftAt = SystemClock.elapsedRealtime()
+        started = true
+        locked = false
+    }
+
+    /** One of those screens was left. */
+    fun left() {
+        if (started && !locked) leftAt = SystemClock.elapsedRealtime()
     }
 
     /** Asks for the fingerprint or screen-lock PIN. [onOk] runs only if it was given. */
@@ -268,9 +359,7 @@ class MainActivity : ComponentActivity() {
                 i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)?.let { uris.addAll(it) }
             }
             if (uris.isEmpty()) i.clipData?.let { c -> for (n in 0 until c.itemCount) c.getItemAt(n).uri?.let { uris.add(it) } }
-            val incoming = uris.mapNotNull { u -> try { uk.jj.torusgallery.vault.Intake.ofUri(this, u) } catch (_: Exception) { null } }
-            if (incoming.isNotEmpty()) PrivateUi.offer(incoming)
-            else if (uris.isNotEmpty()) android.widget.Toast.makeText(this, "Only photos and videos can go into Private.", android.widget.Toast.LENGTH_LONG).show()
+            if (uris.isNotEmpty()) PrivateUi.offerShared(applicationContext, uris)
             i.action = Intent.ACTION_MAIN
             return
         }
@@ -363,9 +452,9 @@ private fun AppRoot(
 
         val scope = rememberCoroutineScope()
         val ops = remember { PhotoOps(ctx.applicationContext, scope) }
-        val stack = remember { mutableStateListOf<Entry>() }
-        val nav = remember { Nav(stack).also { it.reset() } }
         val holder = rememberSaveableStateHolder()
+        val stack = androidx.compose.runtime.saveable.rememberSaveable(saver = Routes.saver) { mutableStateListOf<Entry>() }
+        val nav = remember { Nav(stack, onGone = { holder.removeState(it) }).also { if (stack.isEmpty()) it.reset() } }
 
         LaunchedEffect(Unit) {
             Library.start(ctx)
@@ -461,7 +550,7 @@ private fun AppRoot(
                     is Screen.SettingsPage -> SettingsPageScreen(s.page, nav, resumeTick)
                     Screen.Bin -> BinScreen(nav)
                     Screen.Cleanup -> CleanupScreen(nav)
-                    is Screen.CleanupKind -> CleanupKindScreen(s.kind, nav)
+                    is Screen.CleanupKind -> CleanupKindScreen(s.kind, nav, s)
                     is Screen.Edit -> EditorScreen(s.path, nav, s.share)
                     is Screen.Slideshow -> SlideshowScreen(s.paths, nav)
                     Screen.Bursts -> BurstsScreen(nav)
@@ -524,9 +613,11 @@ private fun LockScreen() {
 private fun StrandedShotsPrompt(resumeTick: Int) {
     val ctx = LocalContext.current
     val ops = LocalOps.current
-    var found by remember { mutableStateOf<Pair<Prefs.Dangling, List<File>>?>(null) }
+    var found by remember { mutableStateOf<Pair<Prefs.Dangling, List<Store.Stranded>>?>(null) }
+    var unclean by remember { mutableStateOf<List<File>>(emptyList()) }
 
     LaunchedEffect(resumeTick) {
+        unclean = withContext(Dispatchers.IO) { Prefs.unclean.map { File(it) }.filter { it.isFile } }
         val d = Prefs.danglingSession() ?: return@LaunchedEffect
         val s = SessionBus.state.value
         if (s.active || s.finishing) return@LaunchedEffect
@@ -535,23 +626,44 @@ private fun StrandedShotsPrompt(resumeTick: Int) {
             return@LaunchedEffect
         }
         val shots = withContext(Dispatchers.IO) {
-            Store.strandedShots(d.start, d.lastSeen + 15_000, Prefs.includeVideo)
+            // The session kept a list of its shots and the album each was for. Only those are offered.
+            d.shots?.map { Store.Stranded(File(it.dir, it.name), it.target, it.moved.takeIf { m -> m.isNotEmpty() }?.let { m -> File(m) }) }
+                ?.filter { it.file.isFile || it.moved?.isFile == true }
+                ?: Store.strandedShots(d.start, d.lastSeen + 15_000, Prefs.includeVideo).map { Store.Stranded(it, d.dir) }
         }
         val now = SessionBus.state.value
         if (now.active || now.finishing) return@LaunchedEffect
         if (shots.isEmpty()) Prefs.sessionEnded() else found = d to shots
     }
 
-    val f = found ?: return
+    val f = found
+    if (f == null) {
+        if (unclean.isNotEmpty()) {
+            val list = unclean
+            ConfirmDialog(
+                title = "Hidden details are still in ${plural(list.size, "shot")}",
+                text = "Your settings say shots are cleaned as they are filed, but ${if (list.size == 1) "this one" else "these"} could not be: " +
+                    list.take(5).joinToString(", ") { it.name } + (if (list.size > 5) "…" else "") +
+                    ". RAW files and a few other kinds cannot be cleaned at all.",
+                confirmLabel = "Try again",
+                dismissLabel = "Leave ${if (list.size == 1) "it" else "them"}",
+                onDismiss = { Prefs.unclean = emptyList(); unclean = emptyList() },
+                onConfirm = { ops.runMakeSafe(list) },
+            )
+        }
+        return
+    }
     val (d, shots) = f
     val time = SimpleDateFormat("HH:mm", Locale.UK)
     val n = if (shots.size == 1) "1 shot" else "${shots.size} shots"
-    val album = Naming.leaf(d.dir)
+    val albums = shots.groupBy { it.dir }
+    val where = if (albums.size == 1) Naming.leaf(shots[0].dir) else albums.entries.joinToString(", ") { "${it.value.size} in ${Naming.leaf(it.key)}" }
     ConfirmDialog(
-        title = "Finish your last session?",
-        text = "The phone closed Torus Gallery part-way through the session that started at " +
-            "${time.format(Date(d.start))}. $n taken then ${if (shots.size == 1) "is" else "are"} " +
-            "still in the Camera album.\n\nFinish the job and put ${if (shots.size == 1) "it" else "them"} in $album?",
+        title = if (d.ended) "File the shots that were left?" else "Finish your last session?",
+        text = (if (d.ended) "Some shots from the session that started at ${time.format(Date(d.start))} could not be filed at the time. "
+            else "The phone closed Torus Gallery part-way through the session that started at ${time.format(Date(d.start))}. ") +
+            "$n taken then ${if (shots.size == 1) "is" else "are"} not finished with.\n\n" +
+            (if (albums.size == 1) "Finish the job and put ${if (shots.size == 1) "it" else "them"} in $where?" else "Finish the job and put them where they were meant to go ($where)?"),
         confirmLabel = "Finish",
         dismissLabel = if (shots.size == 1) "Leave it there" else "Leave them there",
         onDismiss = {
@@ -560,8 +672,17 @@ private fun StrandedShotsPrompt(resumeTick: Int) {
         },
         onConfirm = {
             ops.work("Finishing…") {
-                val done = Store.fileStranded(ctx, shots, d.dir)
-                ops.say(if (done == 1) "1 shot filed to $album." else "$done shots filed to $album.")
+                val r = Store.fileStranded(ctx, shots)
+                if (r.left.isNotEmpty()) {
+                    Prefs.sessionBegan(d.start, d.dir)
+                    Prefs.sessionLeft(r.left.map { Prefs.Shot(it.file.parent ?: "", it.file.name, it.dir, it.file.length(), it.file.lastModified(), tried = true) })
+                }
+                if (r.unclean.isNotEmpty()) Prefs.unclean = Prefs.unclean + r.unclean.map { it.path }
+                ops.say(
+                    (if (r.done == 1) "1 shot filed to $where." else if (albums.size == 1) "${r.done} shots filed to $where." else "${r.done} shots filed.") +
+                        (if (r.left.isNotEmpty()) " ${plural(r.left.size, "shot")} could not be moved. You will be asked again next time." else "") +
+                        (if (r.unclean.isNotEmpty()) " ${plural(r.unclean.size, "shot")} still ${if (r.unclean.size == 1) "holds" else "hold"} hidden details." else ""),
+                )
             }
         },
     )

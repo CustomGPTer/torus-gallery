@@ -81,6 +81,9 @@ import coil.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import uk.jj.torusgallery.core.Timeline
 import uk.jj.torusgallery.data.Favs
 import uk.jj.torusgallery.data.MediaItem
@@ -204,6 +207,8 @@ fun MediaGrid(
     state: LazyGridState = rememberLazyGridState(),
     contentPadding: PaddingValues = PaddingValues(0.dp),
     lead: (@Composable () -> Unit)? = null,
+    /** False when only one photo is being asked for: then a hold does nothing, and a tap always chooses. */
+    canSelect: Boolean = true,
 ) {
     val ctx = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -278,7 +283,8 @@ fun MediaGrid(
                         } while (event.changes.any { it.pressed })
                     }
                 }
-                .pointerInput(model, leadCount) {
+                .pointerInput(model, leadCount, canSelect) {
+                    if (!canSelect) return@pointerInput
                     // Hold a finger on a photo to tick it, then drag to tick a run. This watches
                     // touches before the photos themselves see them, and only steps in once the
                     // finger has stayed put long enough; until then taps and scrolling are untouched.
@@ -356,6 +362,7 @@ fun MediaGrid(
                         dot = dot,
                         thumb = thumb,
                         onClick = { if (selection.active) selection.toggle(path) else onOpen(item) },
+                        onSelect = if (canSelect) { { selection.toggle(path) } } else null,
                     )
                 }
             }
@@ -400,6 +407,8 @@ fun MediaCell(
     dot: Boolean,
     thumb: Int,
     onClick: () -> Unit,
+    /** Ticks or unticks it. Offered to TalkBack and switch access as an action of its own, since they cannot do the hold and drag. */
+    onSelect: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val inset by animateFloatAsState(if (selected) 0.86f else 1f, label = "inset")
@@ -407,6 +416,12 @@ fun MediaCell(
         modifier = Modifier
             .aspectRatio(1f)
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .semantics {
+                if (onSelect != null) {
+                    this.selected = selected
+                    onLongClick(if (selected) "Untick" else "Tick") { onSelect(); true }
+                }
+            }
             .clickable(onClick = onClick),
     ) {
         Box(

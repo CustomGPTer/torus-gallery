@@ -31,6 +31,8 @@ class ExifData(
         for (e in ifd0) c = c or catIfd0(e.tag)
         for (e in exif) c = c or catExif(e.tag)
         if (gps.isNotEmpty()) c = c or Cat.LOCATION
+        // The satellites' clock is a date and time as much as the camera's is.
+        if (gps.any { it.tag in GPS_WHEN }) c = c or Cat.DATE
         if (ifd1.isNotEmpty() || thumbnail != null) c = c or Cat.THUMBNAIL
         return c
     }
@@ -40,7 +42,7 @@ class ExifData(
         val c = cats()
         if (c and Cat.LOCATION != 0) out.add(Finding(Cat.LOCATION, position() ?: "GPS data"))
         if (c and Cat.DATE != 0) {
-            val d = text(exif, 0x9003) ?: text(exif, 0x9004) ?: text(ifd0, 0x0132)
+            val d = text(exif, 0x9003) ?: text(exif, 0x9004) ?: text(ifd0, 0x0132) ?: text(gps, 0x001D)
             out.add(Finding(Cat.DATE, d ?: "Date and time taken"))
         }
         if (c and Cat.DEVICE != 0) {
@@ -52,7 +54,7 @@ class ExifData(
             out.add(Finding(Cat.SETTINGS, if (n == 1) "1 setting (lens, exposure, size)" else "$n settings (lens, exposure, size)"))
         }
         if (c and Cat.THUMBNAIL != 0) {
-            out.add(Finding(Cat.THUMBNAIL, thumbnail?.let { "A small copy of the picture, ${it.size / 1024 + 1} KB" } ?: "Preview block"))
+            out.add(Finding(Cat.THUMBNAIL, thumbnail?.let { "A small copy of the picture, ${1 + (it.size - 1).coerceAtLeast(0) / 1024} KB" } ?: "Preview block"))
         }
         if (c and Cat.SAMSUNG != 0) out.add(Finding(Cat.SAMSUNG, "Maker's notes"))
         if (c and Cat.OTHER != 0) {
@@ -102,7 +104,7 @@ class ExifData(
             c != Cat.OTHER && mask and c != 0 && !(it.tag == 0x0112 && uprightMark(it))
         }
         val keepExif = exif.filter { val c = catExif(it.tag); c != Cat.OTHER && c != 0 && mask and c != 0 }
-        val keepGps = if (p.location) gps else emptyList()
+        val keepGps = if (p.location) gps.filter { p.date || it.tag !in GPS_WHEN } else emptyList()
         val thumb = if (p.thumbnail) thumbnail else null
         val keep1 = if (thumb != null) ifd1.filter { it.tag != 0x0201 && it.tag != 0x0202 && it.tag != 0x0111 && it.tag != 0x0117 } else emptyList()
         if (keep0.isEmpty() && keepExif.isEmpty() && keepGps.isEmpty() && thumb == null) return null
@@ -272,6 +274,8 @@ class ExifData(
             )
         }
 
+        /** GPS time and GPS date. */
+        private val GPS_WHEN = setOf(0x0007, 0x001D)
         private val DEVICE_0 = setOf(0x010F, 0x0110, 0x0131)
         private val SETTINGS_0 = setOf(
             0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0115, 0x011A, 0x011B, 0x011C, 0x0128, 0x0211, 0x0212, 0x0213, 0x0214,

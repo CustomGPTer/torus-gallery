@@ -45,7 +45,7 @@ class PhotoWidget : AppWidgetProvider() {
     companion object {
         /** Which photos the widget may show, best first. Videos, GIFs and RAW files are left out. */
         fun candidates(ctx: Context): List<File> {
-            fun ok(f: File) = f.isFile && !Naming.isVideo(f.name) && !Naming.isGif(f.name) && !Naming.isRaw(f.name)
+            fun ok(f: File) = uk.jj.torusgallery.data.Library.mayShow(f.path) && f.isFile && !Naming.isVideo(f.name) && !Naming.isGif(f.name) && !Naming.isRaw(f.name)
             val favs = try { Db.get(ctx).favs().map { File(it) }.filter { ok(it) } } catch (e: Exception) { emptyList() }
             if (favs.isNotEmpty()) return favs
             return Store.cameraDirs.flatMap { d -> d.listFiles()?.filter { ok(it) && Naming.isMedia(it.name) } ?: emptyList() }

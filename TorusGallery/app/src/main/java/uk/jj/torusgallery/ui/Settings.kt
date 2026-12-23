@@ -115,15 +115,26 @@ private val PAGES = listOf(
     PageInfo(PAGE_ABOUT, "About and updates", "Version, the update link, more apps, licences", Icons.Outlined.Info),
 )
 
+private const val GO_PLACES = "go:places"
+private const val GO_PEOPLE = "go:people"
+
 /** Every setting by name, so the search box can send you to the right page. */
-private val INDEX = listOf(
+internal val INDEX = listOf(
     "Theme" to PAGE_LOOK, "Dark" to PAGE_LOOK, "Light" to PAGE_LOOK, "Wallpaper colours" to PAGE_LOOK,
     "Opening screen" to PAGE_LOOK, "Photos across" to PAGE_LOOK, "Grid size" to PAGE_LOOK, "Albums across" to PAGE_LOOK,
     "Safe pill" to PAGE_LOOK, "HDR" to PAGE_LOOK, "Keep the screen on" to PAGE_LOOK, "Play videos" to PAGE_LOOK,
     "Repeat videos" to PAGE_LOOK, "Sound" to PAGE_LOOK, "Mute" to PAGE_LOOK,
     "Search inside photos" to PAGE_LIBRARY, "Tags, notes and stars" to PAGE_LIBRARY, "Clean up" to PAGE_LIBRARY,
     "Duplicates" to PAGE_LIBRARY, "Blurry photos" to PAGE_LIBRARY,
-    "Backup" to PAGE_LIBRARY, "Restore" to PAGE_LIBRARY, "More apps" to PAGE_ABOUT, "Widget" to PAGE_LOOK, "Places" to PAGE_LIBRARY,
+    "Backup" to PAGE_LIBRARY, "Restore" to PAGE_LIBRARY, "More apps" to PAGE_ABOUT, "Places" to GO_PLACES,
+    "Show junk folders" to PAGE_LIBRARY, "Write tags, notes and stars into the photo" to PAGE_LIBRARY, "Back up and restore" to PAGE_LIBRARY,
+    "Find faces and group them into people" to PAGE_LIBRARY, "Folders hidden from Torus Gallery" to PAGE_LIBRARY, "Open the bin" to PAGE_LIBRARY,
+    "Use my wallpaper's colours" to PAGE_LOOK, "Photos across the screen" to PAGE_LOOK, "Albums across the screen" to PAGE_LOOK, "Show the Safe pill" to PAGE_LOOK,
+    "Show HDR photos in HDR" to PAGE_LOOK, "Repeat" to PAGE_LOOK, "Move videos too" to PAGE_CAMERA, "Add Shoot to the home screen" to PAGE_CAMERA,
+    "The Share button" to PAGE_PRIVACY, "Keep the original" to PAGE_PRIVACY, "Reset the file's date" to PAGE_PRIVACY, "Colour profile and HDR" to PAGE_PRIVACY,
+    "Lock Torus Gallery" to PAGE_LOCK, "Ask again" to PAGE_LOCK, "Hide from screenshots and recent apps" to PAGE_LOCK,
+    "Privacy policy" to PAGE_ABOUT, "Email" to PAGE_ABOUT, "Open source" to PAGE_ABOUT, "Open-source licences" to PAGE_ABOUT, "Credit" to PAGE_ABOUT, "People" to GO_PEOPLE, "Forget all faces" to PAGE_LIBRARY,
+    "Saving a frame from a video" to PAGE_LOOK, "Start playing straight away" to PAGE_LOOK, "Start with the sound off" to PAGE_LOOK,
     "Junk folders" to PAGE_LIBRARY, "Hidden folders" to PAGE_LIBRARY, "Bin" to PAGE_LIBRARY, "Deleted photos" to PAGE_LIBRARY,
     "Clean every shot" to PAGE_CAMERA, "Timestamp on photos" to PAGE_CAMERA, "Coordinates on photos" to PAGE_CAMERA,
     "File names" to PAGE_CAMERA, "Move shots" to PAGE_CAMERA, "Videos" to PAGE_CAMERA, "Home screen shortcut" to PAGE_CAMERA,
@@ -178,6 +189,12 @@ fun SettingsHome(nav: Nav) {
                     )
                 }
                 for ((name, page) in hits) {
+                    // A few of these are screens of their own, not settings on a page.
+                    val screen = when (page) { GO_PLACES -> Screen.Places; GO_PEOPLE -> Screen.People; else -> null }
+                    if (screen != null) {
+                        SettingRow(title = name, detail = "Open it", icon = Icons.Outlined.PhotoLibrary, onClick = { nav.push(screen) })
+                        continue
+                    }
                     val info = PAGES.first { it.key == page }
                     SettingRow(title = name, detail = "In " + info.title, icon = info.icon, onClick = { nav.push(Screen.SettingsPage(page)) })
                 }
@@ -592,7 +609,7 @@ private fun AboutPage(nav: Nav) {
     SettingRow(title = "Website", detail = SITE_URL, onClick = { Actions.openUrl(ctx, SITE_URL) })
     SettingRow(title = "More apps", detail = "All the free apps on torusapps.com.", onClick = { Actions.openUrl(ctx, MORE_APPS_URL) })
     SettingRow(title = "Privacy policy", detail = PRIVACY_URL, onClick = { Actions.openUrl(ctx, PRIVACY_URL) })
-    SettingRow(title = "Email", detail = CONTACT_EMAIL, onClick = { Actions.openUrl(ctx, "mailto:$CONTACT_EMAIL") })
+    SettingRow(title = "Email", detail = CONTACT_EMAIL, onClick = { Actions.email(ctx, CONTACT_EMAIL) })
     SettingRow(title = "Open source (GPL-3.0)", detail = "View source and licence", onClick = { Actions.openUrl(ctx, "https://github.com/CustomGPTer/torus-gallery") })
     SettingRow(title = "Open-source licences", detail = "The free software Torus Gallery is built with.", onClick = { licences = true })
     if (licences) {
@@ -735,9 +752,9 @@ fun BinScreen(nav: Nav) {
                 TextButton(onClick = {
                     picked = null
                     scope.launch {
-                        withContext(Dispatchers.IO) { Store.deleteForever(ctx, e) }
+                        val ok = withContext(Dispatchers.IO) { Store.deleteForever(ctx, e) }
                         Prefs.bump()
-                        ops.say("Deleted for good.")
+                        ops.say(if (ok) "Deleted for good." else "The phone would not delete it. It is still in the bin, so try again.")
                     }
                 }) { Text("Delete for good", color = MaterialTheme.colorScheme.error) }
             },
@@ -752,8 +769,8 @@ fun BinScreen(nav: Nav) {
             onDismiss = { emptyAsk = false },
             onConfirm = {
                 ops.work("Emptying the bin…") {
-                    for (e in list) Store.deleteForever(ctx, e)
-                    ops.say("The bin is empty.")
+                    val left = list.count { !Store.deleteForever(ctx, it) }
+                    ops.say(if (left == 0) "The bin is empty." else "The phone would not delete ${plural(left)}. ${if (left == 1) "It is" else "They are"} still in the bin, so try again.")
                 }
             },
         )

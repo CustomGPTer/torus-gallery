@@ -67,6 +67,8 @@ object Boxes {
 
 /** One change to make to a file in place: new bytes at a position, or a run of zeros. */
 class Patch private constructor(val pos: Long, val data: ByteArray?, val zeros: Long) {
+    fun movedBy(n: Long) = Patch(pos + n, data, zeros)
+
     companion object {
         fun bytes(pos: Long, data: ByteArray) = Patch(pos, data, 0)
         fun zeros(pos: Long, len: Long) = Patch(pos, null, len)

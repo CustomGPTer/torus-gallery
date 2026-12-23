@@ -16,6 +16,20 @@ class PdfEntry(
     val note: String,
 )
 
+/** Draws and measures writing the PDF's own letters do not cover. Given by the phone; left out in plain tests. */
+interface PdfInk {
+    fun width(s: String, size: Float, bold: Boolean): Float
+    /** How many letters fit in [maxWidth], never splitting one. */
+    fun room(s: String, size: Float, bold: Boolean, maxWidth: Float): Int
+    /** Black (or grey) on white, [SCALE] dots to the point, with [BELOW] of the type size under the line. */
+    fun draw(s: String, size: Float, bold: Boolean, grey: Boolean): PdfImage?
+
+    companion object {
+        const val SCALE = 4f
+        const val BELOW = 0.35f
+    }
+}
+
 /**
  * Writes the photo report as a PDF: A4, two photos to a page, each with its
  * name, date, tags and note underneath.
@@ -25,6 +39,10 @@ class PdfEntry(
  * so it is unit tested and the output can be checked with ordinary PDF tools.
  */
 class PdfWriter(private val out: OutputStream) {
+    private var ink: PdfInk? = null
+    /** The pictures the page being written uses. */
+    private var onPage = StringBuilder()
+
     private var written = 0L
     private val offsets = ArrayList<Long>() // offsets[n-1] = where object n starts
 
@@ -70,8 +88,10 @@ class PdfWriter(private val out: OutputStream) {
         title: String,
         subtitle: String,
         entries: List<PdfEntry>,
+        ink: PdfInk? = null,
         image: (Int) -> PdfImage?,
     ) {
+        this.ink = ink
         raw("%PDF-1.4\n")
         raw(byteArrayOf('%'.code.toByte(), 0xE2.toByte(), 0xE3.toByte(), 0xCF.toByte(), 0xD3.toByte(), '\n'.code.toByte()))
 
@@ -90,6 +110,7 @@ class PdfWriter(private val out: OutputStream) {
         for (p in 0 until pageCount) {
             val c = StringBuilder()
             val xobjects = StringBuilder()
+            onPage = xobjects
 
             // Header band
             c.text(MARGIN, PAGE_H - MARGIN - 14f, title, 14f, bold = true, maxWidth = CONTENT_W - 90f)
@@ -137,14 +158,14 @@ class PdfWriter(private val out: OutputStream) {
                 y -= LINE
                 var linesLeft = CAPTION_LINES
                 if (e.tags.isNotEmpty()) {
-                    for (line in wrap("Tags: " + e.tags.joinToString(", "), 9f, CONTENT_W, 2)) {
+                    for (line in wrap("Tags: " + e.tags.joinToString(", "), 9f, CONTENT_W, 2, ink)) {
                         c.text(MARGIN, y, line, 9f)
                         y -= LINE
                         linesLeft--
                     }
                 }
                 if (e.note.isNotBlank()) {
-                    for (line in wrap(e.note.trim(), 9f, CONTENT_W, linesLeft)) {
+                    for (line in wrap(e.note.trim(), 9f, CONTENT_W, linesLeft, ink)) {
                         c.text(MARGIN, y, line, 9f)
                         y -= LINE
                     }
@@ -165,7 +186,7 @@ class PdfWriter(private val out: OutputStream) {
 
         obj(pages, "<< /Type /Pages /Count ${pageIds.size} /Kids [${pageIds.joinToString(" ") { "$it 0 R" }}] >>")
         obj(catalog, "<< /Type /Catalog /Pages $pages 0 R >>")
-        obj(info, "<< /Title ${pdfString(title)} /Producer (Torus Gallery) >>")
+        obj(info, "<< /Title ${if (western(title)) pdfString(title) else "<FEFF" + title.toByteArray(Charsets.UTF_16BE).joinToString("") { "%02X".format(it) } + ">"} /Producer (Torus Gallery) >>")
 
         val xref = written
         val sb = StringBuilder()
@@ -184,7 +205,26 @@ class PdfWriter(private val out: OutputStream) {
         x: Float, y: Float, s: String, size: Float,
         bold: Boolean = false, grey: Boolean = false, maxWidth: Float = Float.MAX_VALUE,
     ): StringBuilder {
-        val shown = fit(s, size, maxWidth, bold)
+        val shown = fit(s, size, maxWidth, bold, ink)
+        val pen = ink
+        if (pen != null && !western(shown)) {
+            // The PDF's own letters cover Western writing only. Anything else (Japanese, Arabic, a star) is drawn by the phone and put in as a picture.
+            val img = pen.draw(shown, size, bold, grey)
+            if (img != null) {
+                val id = newId()
+                stream(
+                    id,
+                    "/Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                    img.jpeg,
+                )
+                val name = "Tx$id"
+                onPage.append("/$name $id 0 R ")
+                val w = img.width / PdfInk.SCALE
+                val h = img.height / PdfInk.SCALE
+                append("q ${f(w)} 0 0 ${f(h)} ${f(x)} ${f(y - size * PdfInk.BELOW)} cm /$name Do Q\n")
+                return this
+            }
+        }
         append(if (grey) "0.42 g " else "0.1 g ")
         append("BT /").append(if (bold) "F2" else "F1").append(' ').append(f(size)).append(" Tf ")
         append(f(x)).append(' ').append(f(y)).append(" Td ").append(pdfString(shown)).append(" Tj ET\n")
@@ -192,7 +232,7 @@ class PdfWriter(private val out: OutputStream) {
     }
 
     private fun StringBuilder.textRight(x: Float, y: Float, s: String, size: Float, grey: Boolean = false) =
-        text(x - width(s, size, false), y, s, size, grey = grey)
+        text(x - wide(s, size, false, ink), y, s, size, grey = grey)
 
     companion object {
         const val PAGE_W = 595.28f
@@ -232,44 +272,62 @@ class PdfWriter(private val out: OutputStream) {
             return w * size / 1000f * (if (bold) 1.08f else 1f)
         }
 
+        /** True when every letter is one the PDF's own fonts have. */
+        fun western(s: String): Boolean = s.all { it == '?' || winAnsi(it) != '?'.code }
+
+        private fun wide(s: String, size: Float, bold: Boolean, ink: PdfInk?): Float =
+            if (ink == null || western(s)) width(s, size, bold) else ink.width(s, size, bold)
+
+        /** How many letters of [s], from the start, fit in [maxWidth]. One pass, however long [s] is, and never half of a two-part letter. */
+        private fun room(s: String, size: Float, maxWidth: Float, bold: Boolean, ink: PdfInk?): Int {
+            if (ink != null && !western(s.take(400))) return ink.room(s.take(2000), size, bold, maxWidth)
+            val most = maxWidth * 1000f / size / (if (bold) 1.08f else 1f)
+            var w = 0
+            for (i in s.indices) {
+                val b = winAnsi(s[i])
+                w += if (b in 32..126) WIDTHS[b - 32] else 556
+                if (w > most) return if (i > 0 && s[i].isLowSurrogate()) i - 1 else i
+            }
+            return s.length
+        }
+
         /** Cuts [s] with "..." so it fits [maxWidth]. */
-        fun fit(s: String, size: Float, maxWidth: Float, bold: Boolean): String {
+        fun fit(s: String, size: Float, maxWidth: Float, bold: Boolean, ink: PdfInk? = null): String {
             val clean = s.replace('\n', ' ').replace('\r', ' ')
-            if (width(clean, size, bold) <= maxWidth) return clean
-            var end = clean.length
-            while (end > 1 && width(clean.substring(0, end) + "...", size, bold) > maxWidth) end--
+            if (maxWidth == Float.MAX_VALUE || room(clean, size, maxWidth, bold, ink) >= clean.length) return clean
+            val end = room(clean, size, maxWidth - width("...", size, bold), bold, ink).coerceAtLeast(1)
             return clean.substring(0, end).trimEnd() + "..."
         }
 
-        /** Breaks [s] into at most [maxLines] lines no wider than [maxWidth]. */
-        fun wrap(s: String, size: Float, maxWidth: Float, maxLines: Int): List<String> {
+        /** Breaks [s] into at most [maxLines] lines no wider than [maxWidth]. A word too long for a line is carried on to the next. */
+        fun wrap(s: String, size: Float, maxWidth: Float, maxLines: Int, ink: PdfInk? = null): List<String> {
             if (maxLines <= 0) return emptyList()
-            val words = s.replace('\r', ' ').replace('\n', ' ').split(' ').filter { it.isNotEmpty() }
+            val words = java.util.ArrayDeque(s.replace('\r', ' ').replace('\n', ' ').split(' ').filter { it.isNotEmpty() })
             val lines = ArrayList<String>()
             var line = ""
-            var i = 0
-            while (i < words.size) {
-                val w = words[i]
+            while (words.isNotEmpty() && lines.size < maxLines) {
+                val w = words.peekFirst()!!
                 val candidate = if (line.isEmpty()) w else "$line $w"
-                if (width(candidate, size, false) <= maxWidth) {
+                val n = room(candidate, size, maxWidth, false, ink)
+                if (n >= candidate.length) {
                     line = candidate
-                    i++
+                    words.removeFirst()
                 } else if (line.isEmpty()) {
-                    // One very long word: cut it.
-                    lines.add(fit(w, size, maxWidth, false))
-                    i++
+                    val cut = n.coerceAtLeast(1)
+                    lines.add(w.substring(0, cut))
+                    words.removeFirst()
+                    words.addFirst(w.substring(cut))
                 } else {
                     lines.add(line)
                     line = ""
                 }
-                if (lines.size == maxLines) break
             }
             if (lines.size < maxLines && line.isNotEmpty()) {
                 lines.add(line)
-            } else if (i < words.size || (lines.size == maxLines && line.isNotEmpty())) {
+            } else if (words.isNotEmpty() || line.isNotEmpty()) {
                 // Text left over: mark the last line as cut short.
                 val last = lines[lines.size - 1]
-                lines[lines.size - 1] = fit("$last ...", size, maxWidth, false).let {
+                lines[lines.size - 1] = fit("$last ...", size, maxWidth, false, ink).let {
                     if (it.endsWith("...")) it else "$it..."
                 }
             }

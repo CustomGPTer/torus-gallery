@@ -27,6 +27,7 @@ import coil.request.Options
 import okio.Buffer
 import okio.buffer
 import okio.source
+import uk.jj.torusgallery.core.Naming
 import uk.jj.torusgallery.data.MediaItem
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -79,20 +80,29 @@ object Intake {
             open = { FileInputStream(f) },
             thumb = { Private.thumbMaker(f, m.isVideo) },
             removeAfter = if (removeOriginal) f else null,
+            stamp = { stampOf(f) },
         )
     }
 
+    /** Which file is at this path right now: its number on the storage, its size and when it was last written. */
+    fun stampOf(f: File): String? = try {
+        val s = android.system.Os.stat(f.path)
+        "${s.st_dev}:${s.st_ino}:${s.st_size}:${s.st_mtim.tv_sec}.${s.st_mtim.tv_nsec}"
+    } catch (_: Throwable) {
+        if (f.isFile) "${f.length()}:${f.lastModified()}" else null
+    }
+
     /**
-     * Something handed over by another app's Share menu. When it is a file in the phone's own
-     * photo index it is treated like a gallery file (moved in and deleted); otherwise it is copied
-     * and the other app keeps its own.
+     * Something handed over by another app's Share menu. It is always copied, never moved: the app that sent it
+     * decides what happens to its own, even when that is a file this app could reach. Asks the other app for
+     * details, so it is never called on the main thread.
      */
     fun ofUri(ctx: Context, uri: Uri): Private.Incoming? {
         val cr = ctx.contentResolver
         val path = realPath(ctx, uri)
         if (path != null) {
             val f = File(path)
-            if (f.isFile) return ofItem(MediaItem.of(f))
+            if (f.isFile && (Naming.isPhoto(f.name) || Naming.isVideo(f.name))) return ofItem(MediaItem.of(f), removeOriginal = false)
         }
         var name = "Shared ${System.currentTimeMillis()}"
         try {
@@ -110,7 +120,7 @@ object Intake {
         }
         val now = System.currentTimeMillis()
         return Private.Incoming(
-            name = name, mime = type, video = type.startsWith("video/"),
+            name = Private.safeName(name, type), mime = type, video = type.startsWith("video/"),
             modified = now, taken = now, width = 0, height = 0, durationMs = 0, origPath = null,
             open = { cr.openInputStream(uri) ?: throw java.io.IOException("Could not read it") },
             thumb = { Thumbs.fromUri(cr, uri) },

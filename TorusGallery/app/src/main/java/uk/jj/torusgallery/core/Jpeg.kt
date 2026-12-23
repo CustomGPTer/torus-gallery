@@ -150,6 +150,28 @@ object Jpeg {
         "http://ns.google.com/photos/1.0/container/item/",
         "http://ns.google.com/photos/1.0/camera/",
     )
+    /** The names each of those may use, with nothing free-form among them. */
+    private val PLAIN_NAMES = mapOf(
+        "adobe:ns:meta/" to setOf("xmpmeta", "xmptk"),
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#" to setOf("RDF", "Description", "Seq", "li", "about", "parseType"),
+        "http://ns.adobe.com/hdr-gain-map/1.0/" to setOf(
+            "Version", "BaseRenditionIsHDR", "GainMapMin", "GainMapMax", "Gamma", "OffsetSDR", "OffsetHDR", "HDRCapacityMin", "HDRCapacityMax",
+        ),
+        "http://ns.google.com/photos/1.0/container/" to setOf("Directory", "Item"),
+        "http://ns.google.com/photos/1.0/container/item/" to setOf("Semantic", "Mime", "Length", "Padding"),
+        "http://ns.google.com/photos/1.0/camera/" to setOf(
+            "MotionPhoto", "MotionPhotoVersion", "MotionPhotoPresentationTimestampUs",
+            "MicroVideo", "MicroVideoVersion", "MicroVideoOffset", "MicroVideoPresentationTimestampUs",
+        ),
+    )
+    private const val NUM = "[-+]?\\d{1,11}(?:\\.\\d{1,12})?(?:[eE][-+]?\\d{1,3})?"
+    /** Numbers too short to be a date, yes and no, the kinds of picture and the fixed words for them. */
+    private val PLAIN_VALUE = Regex(
+        "\\s*(?:|$NUM|[Tt]rue|[Ff]alse|Resource|Primary|GainMap|MotionPhoto|(?:image|video)/[a-z0-9.+-]{2,12}|Adobe XMP Core [\\w .:/,-]{1,60})\\s*",
+    )
+    private val PACKET = Regex("<\\?xpacket\\s+(?:begin=[\"']\\uFEFF?[\"']\\s+id=[\"']W5M0MpCehiHzreSzNTczkc9d[\"']|end=[\"'][rw][\"'])\\s*\\?>")
+    private val TAG = Regex("<(/?)([A-Za-z_][\\w.-]*):([\\w.-]+)((?:\\s+[\\w.:-]+\\s*=\\s*(?:\"[^\"<]*\"|'[^'<]*'))*)\\s*(/?)>")
+    private val ATTR = Regex("([\\w.-]+):([\\w.-]+)\\s*=\\s*(?:\"([^\"<]*)\"|'([^'<]*)')")
     private val XMLNS = Regex("xmlns:[A-Za-z0-9_.-]+\\s*=\\s*[\"']([^\"']*)[\"']")
 
     /**
@@ -157,10 +179,72 @@ object Jpeg {
      * the HDR layer or the motion clip: no dates, names, places or software.
      */
     fun xmpIsPlain(xmp: ByteArray): Boolean {
+        val s = String(xmp, Charsets.UTF_8).removePrefix(XMP_ID).trimEnd('\u0000').replace(PACKET, "")
+        if (s.isBlank()) return true
+        // Every word of it has to be one that is known: a comment, a stray line of text or an unknown name could say anything.
+        val names = HashMap<String, String>()
+        for (m in XMLNS.findAll(s)) {
+            val prefix = m.value.substringAfter("xmlns:").takeWhile { it != '=' && !it.isWhitespace() }
+            val uri = m.groupValues[1]
+            if (uri !in PLAIN_XMP || (names[prefix] ?: uri) != uri) return false
+            names[prefix] = uri
+        }
+        if (names.isEmpty()) return false
+        fun known(prefix: String, name: String) = names[prefix]?.let { PLAIN_NAMES[it]?.contains(name) } == true
+        var pos = 0
+        for (t in TAG.findAll(s)) {
+            if (!PLAIN_VALUE.matches(s.substring(pos, t.range.first))) return false
+            pos = t.range.last + 1
+            if (!known(t.groupValues[2], t.groupValues[3])) return false
+            var at = 0
+            val attrs = t.groupValues[4]
+            for (a in ATTR.findAll(attrs)) {
+                if (attrs.substring(at, a.range.first).isNotBlank()) return false
+                at = a.range.last + 1
+                if (a.groupValues[1] == "xmlns") continue
+                if (!known(a.groupValues[1], a.groupValues[2]) || !PLAIN_VALUE.matches(a.groupValues[3] + a.groupValues[4])) return false
+            }
+            if (attrs.substring(at).isNotBlank()) return false
+        }
+        return s.substring(pos).isBlank()
+    }
+
+    /**
+     * Just the notes that lead a viewer to the HDR layer and the motion clip, written out afresh from a block that holds
+     * other things as well. Null when it has none of them.
+     */
+    private fun plainXmp(xmp: ByteArray): ByteArray? {
         val s = String(xmp, Charsets.UTF_8)
-        val uris = XMLNS.findAll(s).map { it.groupValues[1] }.toList()
-        if (uris.isEmpty()) return !s.contains("rdf:Description")
-        return uris.all { it in PLAIN_XMP }
+        val cam = StringBuilder()
+        for (n in PLAIN_NAMES.getValue("http://ns.google.com/photos/1.0/camera/")) {
+            Regex("[\\w.-]+:$n\\s*(?:=\\s*[\"']|>)\\s*(-?\\d{1,11})\\s*[\"'<]").find(s)?.let { cam.append(" GCamera:$n=\"${it.groupValues[1]}\"") }
+        }
+        val items = Regex("<[\\w.-]+:Item\\s([^<>]*?)/?>").findAll(s).map { m ->
+            fun of(n: String, v: String) = Regex("[\\w.-]+:$n\\s*=\\s*[\"']($v)[\"']").find(m.groupValues[1])?.groupValues?.get(1)
+            val kind = of("Semantic", "Primary|GainMap|MotionPhoto") ?: return@map null
+            val mime = of("Mime", "(?:image|video)/[a-z0-9.+-]{2,12}") ?: return@map null
+            "<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"$kind\" Item:Mime=\"$mime\"" +
+                (of("Length", "\\d{1,11}")?.let { " Item:Length=\"$it\"" } ?: "") + (of("Padding", "\\d{1,11}")?.let { " Item:Padding=\"$it\"" } ?: "") + "/></rdf:li>"
+        }.toList()
+        // One it does not know in the middle of the list would make the rest point to the wrong place, so then the list is left out.
+        val list = if (items.isEmpty() || items.any { it == null }) "" else "<Container:Directory><rdf:Seq>" + items.joinToString("") + "</rdf:Seq></Container:Directory>"
+        if (cam.isEmpty() && list.isEmpty()) return null
+        val gain = if (s.contains("hdrgm:Version")) " xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"" else ""
+        return (XMP_ID + "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
+            "<rdf:Description xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" " +
+            "xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"$gain$cam>" + list + "</rdf:Description></rdf:RDF></x:xmpmeta>").toByteArray(Charsets.UTF_8)
+    }
+
+    /** True when a JFIF block has a little copy of the picture in it, or anything else past its own few lines. */
+    private fun jfifHasMore(b: ByteArray): Boolean = b.size >= 14 && (b[12] != 0.toByte() && b[13] != 0.toByte() || !Bin.isAllZero(b, 14, b.size))
+
+    /** The JFIF block as it may stay: whole when the little copy is allowed and is all there is, else just its own few lines. */
+    private fun jfif(src: Src, pc: Piece, p: Policy): ByteArray? {
+        val b = payload(src, pc)
+        if (b.size < 14) return null
+        val picture = 3 * (b[12].toInt() and 0xFF) * (b[13].toInt() and 0xFF)
+        if (p.thumbnail && b.size >= 14 + picture) return segment(0xE0, b.copyOf(14 + picture))
+        return segment(0xE0, b.copyOf(14).also { it[12] = 0; it[13] = 0 })
     }
 
     private fun xmpHasGain(xmp: ByteArray): Boolean = Bin.indexOf(xmp, "hdrgm:") >= 0
@@ -208,8 +292,9 @@ object Jpeg {
                         if (xmpHasGain(x)) gain = true
                         if (!xmpIsPlain(x)) clean = false
                     }
-                    Kind.PICTURE, Kind.JFIF, Kind.ICC, Kind.ADOBE -> {}
-                    else -> clean = false
+                    Kind.JFIF -> if (jfifHasMore(payload(src, p))) clean = false
+                    Kind.PICTURE, Kind.ICC, Kind.ADOBE -> {}
+                    else -> if (!Bin.isAllZero(payload(src, p))) clean = false
                 }
             }
             out.add(Embedded(embedded, gain, clean))
@@ -221,10 +306,8 @@ object Jpeg {
 
     /** The data from [floor] to the end of the file; [firstByte] is where it stops being zeros. */
     private fun blob(src: Src, floor: Long, firstByte: Long): Blob {
-        val names = Sef.blockNames(src, floor)
-        val mp4 = firstByte + 8 <= src.size && src.ascii(firstByte + 4, 4) == "ftyp"
-        val motion = mp4 || names.any { it.startsWith("MotionPhoto") }
-        return Blob(floor, src.size, motion, names.isNotEmpty())
+        val found = Tail.look(src, floor)
+        return Blob(floor, src.size, found.any { it.cat == Cat.MOTION }, found.any { it.cat == Cat.SAMSUNG })
     }
 
     // ---------------------------------------------------------------- looking
@@ -262,13 +345,21 @@ object Jpeg {
                 Kind.IPTC -> add(Cat.OTHER, "Caption and keyword block (IPTC)")
                 Kind.COMMENT -> add(Cat.OTHER, "A comment")
                 Kind.APP_OTHER -> add(Cat.OTHER, "Another app's data block")
-                Kind.MPF, Kind.JFIF, Kind.ADOBE, Kind.PICTURE -> {}
+                Kind.JFIF -> if (jfifHasMore(payload(src, p))) add(Cat.THUMBNAIL, "Preview inside the JFIF block")
+                Kind.MPF, Kind.ADOBE, Kind.PICTURE -> {}
             }
         }
 
         val head = parse(src, 0, headerOnly = true)
         for (p in head.pieces) judge(p)
-        if (head.end < 0 && policy != null && !policy.permits(cats)) return Report(true, cats, findings, complete = false)
+        if (head.end < 0 && policy != null && !policy.permits(cats)) {
+            // Stopping here, but the Motion photos album still wants to know, and the two places that say so are quick to look at.
+            val says = head.pieces.any { p ->
+                kindOf(src, p) == Kind.XMP && String(payload(src, p), Charsets.UTF_8).let { MOTION_NOTE.containsMatchIn(it) }
+            }
+            if (says || Sef.blockNames(src, 0).any { it.startsWith("MotionPhoto") }) add(Cat.MOTION, "A short video clip after the picture")
+            return Report(true, cats, findings, complete = false)
+        }
 
         val img = if (head.end >= 0) head else parse(src, 0)
         for (p in img.pieces.drop(head.pieces.size)) if (!p.scan) judge(p)
@@ -278,15 +369,13 @@ object Jpeg {
                     if (x.gainMap) add(Cat.COLOUR, "HDR brightness layer") else add(Cat.SAMSUNG, "An extra picture after the main one")
                     if (!x.clean) add(Cat.OTHER, "Information inside an extra picture")
                 }
-                is Blob -> when {
-                    x.motion -> add(Cat.MOTION, "A short video clip after the picture")
-                    x.samsung -> add(Cat.SAMSUNG, "Samsung's own data after the picture")
-                    else -> add(Cat.OTHER, "Unknown data after the picture")
-                }
+                is Blob -> for (f in Tail.look(src, x.start)) add(f.cat, f.detail)
             }
         }
         return Report(true, cats, findings)
     }
+
+    private val MOTION_NOTE = Regex("[\\w.-]+:(?:MotionPhoto|MicroVideo)\\s*(?:=\\s*[\"']|>)\\s*1")
 
     // --------------------------------------------------------------- cleaning
 
@@ -297,7 +386,7 @@ object Jpeg {
         val extras = extras(src, img.end)
         val hasMotion = extras.any { it is Blob && it.motion }
         val keepTail = extras.isNotEmpty() && (p.samsung || (p.motion && hasMotion))
-        return if (keepTail) cleanKeepingTail(data, src, img, p) else cleanPlain(data, src, img, extras, p)
+        return if (keepTail) cleanKeepingTail(data, src, img, extras, p) else cleanPlain(data, src, img, extras, p)
     }
 
     private fun exifSegment(src: Src, img: Image, p: Policy): ByteArray? {
@@ -334,7 +423,7 @@ object Jpeg {
                 continue
             }
             when (kindOf(src, pc)) {
-                Kind.JFIF -> out.write(data, pc.start.toInt(), pc.len.toInt())
+                Kind.JFIF -> jfif(src, pc, p)?.let { out.write(it) }
                 Kind.JFXX -> if (p.thumbnail) out.write(data, pc.start.toInt(), pc.len.toInt())
                 Kind.ICC -> if (p.colour) rest.add(pc)
                 Kind.ISO_GAIN -> if (gainBytes != null) rest.add(pc)
@@ -371,15 +460,33 @@ object Jpeg {
         val out = ByteArrayOutputStream((g.end - g.start).toInt())
         out.write(0xFF); out.write(0xD8)
         for (pc in g.pieces) {
-            val keep = pc.scan || when (kindOf(src, pc)) {
-                Kind.JFIF, Kind.ICC, Kind.ISO_GAIN, Kind.ADOBE, Kind.PICTURE -> true
-                Kind.XMP -> payload(src, pc).let { xmpHasGain(it) && xmpIsPlain(it) }
-                else -> false
-            }
-            if (keep) out.write(data, pc.start.toInt(), pc.len.toInt())
+            if (!pc.scan && kindOf(src, pc) == Kind.JFIF) { jfif(src, pc, Policy())?.let { out.write(it) }; continue }
+            if (keptInGain(src, pc)) out.write(data, pc.start.toInt(), pc.len.toInt())
         }
         out.write(0xFF); out.write(0xD9)
         return out.toByteArray()
+    }
+
+    private fun keptInGain(src: Src, pc: Piece): Boolean = pc.scan || when (kindOf(src, pc)) {
+        Kind.JFIF, Kind.ICC, Kind.ISO_GAIN, Kind.ADOBE, Kind.PICTURE -> true
+        Kind.XMP -> payload(src, pc).let { xmpHasGain(it) && xmpIsPlain(it) }
+        else -> false
+    }
+
+    /** What has to go from the pictures and data after the main one, wiped where it sits so that nothing after it moves. */
+    private fun tailPatches(src: Src, extras: List<Extra>, p: Policy): List<Patch> {
+        val out = ArrayList<Patch>()
+        for (x in extras) when (x) {
+            is Embedded -> when {
+                if (x.gainMap) !p.colour else !p.samsung -> out.add(Patch.zeros(x.image.start, x.image.end - x.image.start))
+                !x.clean && x.gainMap -> for (pc in x.image.pieces) {
+                    if (!keptInGain(src, pc)) out.add(Patch.zeros(pc.start + 4, pc.len - 4))
+                    else if (!pc.scan && kindOf(src, pc) == Kind.JFIF && pc.len >= 18 && jfifHasMore(payload(src, pc))) out.add(Patch.zeros(pc.start + 16, pc.len - 16))
+                }
+            }
+            is Blob -> out.addAll(Tail.wipe(src, x.start, p))
+        }
+        return out
     }
 
     /** The note that tells a viewer an HDR layer of [gainLen] bytes follows the picture. */
@@ -422,26 +529,30 @@ object Jpeg {
     }
 
     /**
-     * Used when the motion clip or Samsung's extras are allowed to stay: the
-     * part of the file after the picture is kept exactly as the camera wrote it.
+     * Used when the motion clip or Samsung's extras are allowed to stay: what follows
+     * the picture keeps its place and size, with only the parts that are not allowed wiped.
      */
-    private fun cleanKeepingTail(data: ByteArray, src: Src, img: Image, p: Policy): ByteArray {
+    private fun cleanKeepingTail(data: ByteArray, src: Src, img: Image, extras: List<Extra>, p: Policy): ByteArray {
         val out = ByteArrayOutputStream(data.size)
         out.write(0xFF); out.write(0xD8)
         val rest = ArrayList<Piece>()
         var xmpKept = false
+        var xmpFresh: ByteArray? = null
         for (pc in img.pieces) {
             if (pc.scan) {
                 rest.add(pc)
                 continue
             }
             when (kindOf(src, pc)) {
-                Kind.JFIF -> out.write(data, pc.start.toInt(), pc.len.toInt())
+                Kind.JFIF -> jfif(src, pc, p)?.let { out.write(it) }
                 Kind.JFXX -> if (p.thumbnail) out.write(data, pc.start.toInt(), pc.len.toInt())
                 Kind.ICC -> if (p.colour) rest.add(pc)
-                Kind.XMP -> if (!xmpKept && xmpIsPlain(payload(src, pc))) {
-                    rest.add(pc)
-                    xmpKept = true
+                Kind.XMP -> if (!xmpKept) {
+                    val x = payload(src, pc)
+                    if (xmpIsPlain(x)) {
+                        rest.add(pc)
+                        xmpKept = true
+                    } else plainXmp(x)?.let { xmpFresh = segment(0xE1, it); xmpKept = true }
                 }
                 Kind.MPF, Kind.ISO_GAIN, Kind.ADOBE, Kind.PICTURE -> rest.add(pc)
                 Kind.EXIF, Kind.XMP_EXT, Kind.IPTC, Kind.COMMENT, Kind.APP_OTHER -> {}
@@ -449,6 +560,7 @@ object Jpeg {
         }
         exifSegment(src, img, p)?.let { out.write(it) }
 
+        xmpFresh?.let { out.write(it) }
         var mpfOldBase = -1L
         var mpfNewBase = -1
         for (pc in rest) {
@@ -460,7 +572,8 @@ object Jpeg {
         }
         out.write(0xFF); out.write(0xD9)
         val newEnd = out.size()
-        out.write(data, img.end.toInt(), (data.size - img.end).toInt())
+        val tail = Edits(tailPatches(src, extras, p), -1).applyTo(data)
+        out.write(tail, img.end.toInt(), (data.size - img.end).toInt())
         val result = out.toByteArray()
         if (mpfOldBase >= 0) patchMpf(result, mpfNewBase, mpfOldBase, img.end, newEnd)
         return result
@@ -502,31 +615,47 @@ object Jpeg {
 
 /** Samsung's own bundle of data blocks at the very end of a photo (it ends with "SEFT"). */
 object Sef {
+    /** One block: its name, and where it and the data after its name sit. [dataStart] is -1 when it could not be followed. */
+    class Block(val name: String, val start: Long, val dataStart: Long, val end: Long)
+
+    /** [start] is where the list of blocks begins. The blocks themselves come before it. */
+    class Bundle(val start: Long, val blocks: List<Block>)
+
+    private val LOST = Block("?", -1, -1, -1)
+
     /** The names of the blocks in the bundle, or nothing when there is no bundle. */
-    fun blockNames(src: Src, notBefore: Long): List<String> {
+    fun blockNames(src: Src, notBefore: Long): List<String> = read(src, notBefore)?.blocks?.map { it.name } ?: emptyList()
+
+    fun read(src: Src, notBefore: Long): Bundle? {
+        val n = src.size
+        var dir = -1L
         try {
-            val n = src.size
-            if (n - notBefore < 24 || src.ascii(n - 4, 4) != "SEFT") return emptyList()
+            if (n - notBefore < 24 || src.ascii(n - 4, 4) != "SEFT") return null
             val dirLen = Bin.u32le(src.bytes(n - 8, 4), 0)
-            val dir = n - 8 - dirLen
-            if (dir < notBefore || src.ascii(dir, 4) != "SEFH") return emptyList()
+            dir = n - 8 - dirLen
+            if (dir < notBefore || src.ascii(dir, 4) != "SEFH") return null
             val count = Bin.u32le(src.bytes(dir + 8, 4), 0)
-            if (count > 200) return listOf("?")
-            val names = ArrayList<String>()
+            if (count > 200) return Bundle(dir, listOf(LOST))
+            val out = ArrayList<Block>()
             for (i in 0 until count.toInt()) {
                 val e = src.bytes(dir + 12 + 12L * i, 12)
-                val back = Bin.u32le(e, 4)
-                val at = dir - back
-                if (at < notBefore || at + 8 > n) {
-                    names.add("?")
+                val at = dir - Bin.u32le(e, 4)
+                val size = Bin.u32le(e, 8)
+                if (at < notBefore || at + 8 > dir) {
+                    out.add(LOST)
                     continue
                 }
                 val nameLen = Bin.u32le(src.bytes(at + 4, 4), 0)
-                names.add(if (nameLen in 1..64 && at + 8 + nameLen <= n) src.ascii(at + 8, nameLen.toInt()) else "?")
+                if (nameLen !in 1..64 || at + 8 + nameLen > dir) {
+                    out.add(LOST)
+                    continue
+                }
+                val name = src.ascii(at + 8, nameLen.toInt())
+                out.add(if (size < 8 + nameLen || at + size > dir) Block(name, -1, -1, -1) else Block(name, at, at + 8 + nameLen, at + size))
             }
-            return names.ifEmpty { listOf("?") }
+            return Bundle(dir, out.ifEmpty { listOf(LOST) })
         } catch (e: Exception) {
-            return listOf("?")
+            return if (dir < 0) null else Bundle(dir, listOf(LOST))
         }
     }
 }

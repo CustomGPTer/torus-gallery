@@ -136,12 +136,13 @@ private val SHAPES = listOf(
 fun canEdit(name: String, isVideo: Boolean): Boolean = !isVideo && !Naming.isGif(name) && !Naming.isRaw(name)
 
 // A quarter turn clockwise, and a mirror flip, applied to things already placed on the picture.
-private fun Pt.turned() = Pt(1f - y, x)
-private fun Pt.flipped() = Pt(1f - x, y)
-private fun Area.turned() = Area(1f - b, l, 1f - t, r)
-private fun Area.flipped() = Area(1f - r, t, 1f - l, b)
+internal fun Pt.turned() = Pt(1f - y, x)
+internal fun Pt.flipped() = Pt(1f - x, y)
+// A turn swaps which way "leaning in" goes, and a mirror flip reverses it from side to side.
+internal fun Area.turned() = Area(1f - b, l, 1f - t, r, uk.jj.torusgallery.data.Lean(at.straighten, at.sideways, -at.upright))
+internal fun Area.flipped() = Area(1f - r, t, 1f - l, b, uk.jj.torusgallery.data.Lean(-at.straighten, at.upright, -at.sideways))
 
-private fun EditSpec.turnedRight(): EditSpec = copy(
+internal fun EditSpec.turnedRight(): EditSpec = copy(
     // A mirrored picture has to be turned the other way inside to turn the same way on screen.
     quarter = quarter + if (flip) -1 else 1,
     crop = crop.turned(),
@@ -150,7 +151,7 @@ private fun EditSpec.turnedRight(): EditSpec = copy(
     labels = labels.map { Label(it.text, it.at.turned(), it.size, it.colour) },
 )
 
-private fun EditSpec.mirrored(): EditSpec = copy(
+internal fun EditSpec.mirrored(): EditSpec = copy(
     flip = !flip,
     straighten = -straighten,
     crop = crop.flipped(),
@@ -190,12 +191,16 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
     }
 
     var spec by remember { mutableStateOf(EditSpec()) }
-    val history = remember { mutableStateListOf<EditSpec>() }
+    /** Each step back: the edit as it was, and the crop shape that went with it. */
+    val history = remember { mutableStateListOf<Pair<EditSpec, Float?>>() }
     var tool by remember { mutableStateOf(if (forShare) Tool.BLUR else Tool.CROP) }
     /** In the Crop tool: the perspective sliders in place of Straighten. */
     var skew by remember { mutableStateOf(false) }
     /** "faces", "plates" while one is being looked for. */
     var finding by remember { mutableStateOf<String?>(null) }
+    /** Which of the two searches went wrong, so that "nothing found" is never claimed for one that did not finish. */
+    var couldNot by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var askBare by remember { mutableStateOf(false) }
     var sharing by remember { mutableStateOf(false) }
     var sliding by remember { mutableStateOf(false) }
     var shape by remember { mutableStateOf<Float?>(null) }
@@ -206,13 +211,14 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
     var saving by remember { mutableStateOf(false) }
     var typing by remember { mutableStateOf(false) }
 
-    fun set(next: EditSpec, record: Boolean = true) {
-        if (next == spec) return
+    fun set(next: EditSpec, record: Boolean = true, shapeNext: Float? = shape) {
+        if (next == spec && shapeNext == shape) return
         if (record) {
-            history.add(spec)
+            history.add(spec to shape)
             if (history.size > 80) history.removeAt(0)
         }
         spec = next
+        shape = shapeNext
     }
     /** A change made while a finger is still moving: only the first one of the move is remembered for Undo. */
     fun slide(next: EditSpec) {
@@ -220,7 +226,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
         sliding = true
     }
     fun undo() {
-        if (history.isNotEmpty()) spec = history.removeAt(history.size - 1)
+        if (history.isNotEmpty()) history.removeAt(history.size - 1).let { (s, r) -> spec = s; shape = r }
         active = active.coerceAtMost(spec.labels.size - 1)
     }
     fun close() {
@@ -246,10 +252,16 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
             }
             finding = null
             val now = spec
-            val add = if (found == null) emptyList() else Redact.fresh(now.blurs, found)
+            couldNot = if (found == null) couldNot + kind else couldNot - kind
+            if (found != null && (now.quarter != base.quarter || now.flip != base.flip)) {
+                // Turned round while it was being looked at: the places found are for the picture as it was, so it is looked at again.
+                find(kind, quiet)
+                return@launch
+            }
+            val add = if (found == null) emptyList() else Redact.fresh(now.blurs.filter { it.at == base.lean }, found).map { it.copy(at = base.lean) }
             if (add.isNotEmpty()) set(now.copy(blurs = now.blurs + add))
-            if (!quiet || add.isNotEmpty()) ops.say(when {
-                found == null -> "Torus Gallery could not look at this photo."
+            if (!quiet || add.isNotEmpty() || found == null) ops.say(when {
+                found == null -> "Torus Gallery could not look for " + (if (kind == "faces") "faces" else "number plates") + " in this photo. Nothing has been blurred for you: drag a box over anything that should not be seen."
                 add.isNotEmpty() -> (if (kind == "faces") plural(add.size, "face") else plural(add.size, "number plate")) + " blurred. Check them, and drag a box over anything missed."
                 found.isNotEmpty() -> "Everything found is already blurred."
                 kind == "faces" -> "No faces were found. Drag a box over any that were missed."
@@ -263,6 +275,8 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                 find("faces", quiet = true)
                 while (finding != null) kotlinx.coroutines.delay(50)
                 find("plates", quiet = true)
+                while (finding != null) kotlinx.coroutines.delay(50)
+                if (spec.blurs.isEmpty() && couldNot.isEmpty()) ops.say("No faces or number plates were found. Drag a box over anything that should not be seen.")
             }
         }
     }
@@ -282,8 +296,8 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
             IconButton(onClick = { undo() }, enabled = history.isNotEmpty()) {
                 Icon(Icons.AutoMirrored.Rounded.Undo, "Undo", tint = if (history.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.3f))
             }
-            TextButton(onClick = { set(EditSpec()); shape = null; active = -1 }, enabled = spec.changed) { Text("Reset") }
-            if (forShare) Button(onClick = { sharing = true }, enabled = src != null && finding == null, modifier = Modifier.padding(end = 8.dp)) { Text("Share") }
+            TextButton(onClick = { set(EditSpec(), shapeNext = null); active = -1 }, enabled = spec.changed) { Text("Reset") }
+            if (forShare) Button(onClick = { if (spec.blurs.isEmpty() || couldNot.isNotEmpty()) askBare = true else sharing = true }, enabled = src != null && finding == null, modifier = Modifier.padding(end = 8.dp)) { Text("Share") }
             else Button(onClick = { saving = true }, enabled = spec.changed, modifier = Modifier.padding(end = 8.dp)) { Text("Save") }
         }
 
@@ -410,7 +424,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                                     val b = boxing
                                     boxing = null
                                     if (b != null) {
-                                        val a = Area(min(b.first.x, b.second.x), min(b.first.y, b.second.y), max(b.first.x, b.second.x), max(b.first.y, b.second.y))
+                                        val a = Area(min(b.first.x, b.second.x), min(b.first.y, b.second.y), max(b.first.x, b.second.x), max(b.first.y, b.second.y), now.value.lean)
                                         if (a.w > 0.015f && a.h > 0.015f) set(now.value.copy(blurs = now.value.blurs + a))
                                     }
                                 },
@@ -513,8 +527,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                 Tool.CROP -> {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         FilledTonalButton(onClick = {
-                            set(spec.turnedRight())
-                            shape = shape?.let { 1f / it }
+                            set(spec.turnedRight(), shapeNext = shape?.let { 1f / it })
                         }) {
                             Icon(Icons.AutoMirrored.Rounded.RotateRight, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
@@ -529,13 +542,12 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                             FilterChip(
                                 selected = shape == sh.ratio,
                                 onClick = {
-                                    shape = sh.ratio
                                     val r = sh.ratio
                                     if (r != null && s != null) {
                                         val sw = if (spec.turned) s.height else s.width
                                         val shh = if (spec.turned) s.width else s.height
-                                        set(spec.copy(crop = biggest(r, sw.toFloat(), shh.toFloat())))
-                                    }
+                                        set(spec.copy(crop = biggest(r, sw.toFloat(), shh.toFloat())), shapeNext = r)
+                                    } else set(spec, shapeNext = r)
                                 },
                                 label = { Text(sh.name) },
                             )
@@ -648,7 +660,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                 }
                 Tool.DRAW -> {
                     Hint("Draw on the photo with a finger.")
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp)) {
                         Swatches(ink) { ink = it }
                         Spacer(Modifier.width(4.dp))
                         for ((name, wd) in listOf("Fine" to 0.006f, "Medium" to 0.012f, "Thick" to 0.026f)) {
@@ -675,7 +687,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                 }
                 Tool.TEXT -> {
                     val l = spec.labels.getOrNull(active)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                         FilledTonalButton(onClick = { typing = true }) { Text("Add text") }
                         Swatches(l?.let { Color(it.colour) } ?: ink) { picked ->
                             ink = picked
@@ -747,6 +759,19 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
         )
     }
 
+    if (askBare) {
+        ConfirmDialog(
+            title = if (spec.blurs.isEmpty()) "Nothing is blurred" else "Check it before you share",
+            text = (if (couldNot.isEmpty()) "No faces or number plates were found, and no boxes have been drawn."
+                else "Torus Gallery could not look for ${couldNot.sorted().joinToString(" or ") { if (it == "faces") "faces" else "number plates" }} in this photo, so any in it are not blurred" +
+                    (if (spec.blurs.isEmpty()) "." else " unless you have drawn a box over them.")) + " Share it as it looks now?",
+            confirmLabel = "Share it",
+            dismissLabel = "Go back",
+            onDismiss = { askBare = false },
+            onConfirm = { sharing = true },
+        )
+    }
+
     if (sharing) {
         LaunchedEffect(Unit) {
             val wanted = spec
@@ -780,16 +805,20 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
         var asCopy by remember { mutableStateOf(true) }
         var format by remember { mutableStateOf(own ?: "jpg") }
         var side by remember { mutableIntStateOf(0) }
+        // A very large photo cannot be edited whole on a phone. That is said here, before it is saved, not found out afterwards.
+        val most by androidx.compose.runtime.produceState<Pair<Int, Int>?>(null, file) { value = withContext(Dispatchers.IO) { Editing.reducedTo(file) } }
+        val shrinks = side == 0 && most != null
         ModalBottomSheet(onDismissRequest = { saving = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp)) {
                 Text("Save the edited photo", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(10.dp))
                 SaveChoice(asCopy, "Save as a copy", "Your original stays exactly as it is. The edit is saved beside it.") { asCopy = true }
                 SaveChoice(
                     !asCopy, "Replace the original",
                     if (own == null) "Not for this kind of photo: it is saved as a JPEG copy instead."
+                    else if (shrinks) "Not at full size: this photo is too big to edit without making it smaller."
                     else "The edit takes the original's place. The original waits in the bin for ${Store.BIN_DAYS} days.",
-                    enabled = own != null,
+                    enabled = own != null && !shrinks,
                 ) {
                     asCopy = false
                     format = own ?: "jpg"
@@ -804,10 +833,15 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                 Spacer(Modifier.height(8.dp))
                 Text("Size", style = MaterialTheme.typography.titleSmall)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for ((px, name) in listOf(0 to "Full size", 2560 to "Large", 1600 to "Medium", 1024 to "Small")) {
-                        FilterChip(selected = side == px, onClick = { side = px }, label = { Text(name) })
+                    for ((px, name) in listOf(0 to (most?.let { "Largest possible, ${it.first} × ${it.second}" } ?: "Full size"), 2560 to "Large", 1600 to "Medium", 1024 to "Small")) {
+                        FilterChip(selected = side == px, onClick = { side = px; if (px == 0 && most != null) asCopy = true }, label = { Text(name) })
                     }
                 }
+                if (shrinks) Text(
+                    "This photo has more detail than can be edited at once on a phone, so the copy is saved smaller than the original.",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
                 Text(
                     "JPEG suits photos. PNG keeps every dot exactly but makes a much bigger file. Smaller sizes are for sending.",
                     style = MaterialTheme.typography.bodySmall,
@@ -820,7 +854,7 @@ fun EditorScreen(path: String, nav: Nav, forShare: Boolean = false) {
                     Button(
                         onClick = {
                             saving = false
-                            val options = Editing.SaveOptions(asCopy = asCopy, format = format, maxSide = side)
+                            val options = Editing.SaveOptions(asCopy = asCopy || shrinks, format = format, maxSide = side)
                             val wanted = spec
                             ops.work("Saving the photo…") {
                                 val out = Editing.save(ctx, file, wanted, options)

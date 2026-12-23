@@ -10,7 +10,7 @@ import java.util.Calendar
 import java.util.Locale
 
 /** A trip, ready to show: its name ("Paris, June 2025"), its photos newest first, and the one on its card. */
-class Trip(val title: String, val items: List<MediaItem>, val cover: MediaItem)
+class Trip(val title: String, val items: List<MediaItem>, val cover: MediaItem, /** Its own: the first photo taken away, which is in no other trip. */ val id: String = cover.path)
 
 /** Trips worked out from where photos were taken (read by [Places]). Nothing is stored; it is worked out when shown. */
 object TripList {
@@ -27,7 +27,7 @@ object TripList {
             val away = t.awayIds.mapNotNull { byPath[it] }
             val place = away.mapNotNull { Places.name(it) }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: "A trip"
             val town = place.substringBefore(',').trim()
-            Trip("$town, ${span(t.start, t.end)}", items, away.getOrElse(away.size / 2) { items.first() })
+            Trip("$town, ${span(t.start, t.end)}", items, away.getOrElse(away.size / 2) { items.first() }, t.awayIds.first())
         }
     }
 

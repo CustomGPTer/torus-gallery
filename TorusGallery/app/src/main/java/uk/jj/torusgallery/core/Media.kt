@@ -40,6 +40,9 @@ object Media {
         Report.UNSUPPORTED
     } catch (e: Exception) {
         Report.UNSUPPORTED
+    } catch (e: OutOfMemoryError) {
+        // Not enough room to look at it all: it is never called safe on a guess.
+        Report(true, 0, emptyList(), complete = false)
     }
 
     fun inspect(file: File, policy: Policy?): Report = try {

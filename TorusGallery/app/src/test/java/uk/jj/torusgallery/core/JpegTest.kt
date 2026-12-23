@@ -84,8 +84,11 @@ class JpegTest {
             return out
         }
         val loc = exifOf(keep(Policy(location = true), Cat.LOCATION))!!
-        assertEquals(before.gps.size, loc.gps.size)
-        for (e in before.gps) assertArrayEquals(e.value, loc.gps.first { it.tag == e.tag }.value)
+        // The satellites' time and date are a date: they go with the date switch, not the place.
+        val place = before.gps.filter { it.tag != 0x07 && it.tag != 0x1D }
+        assertEquals(before.gps.size - 2, place.size)
+        assertEquals(place.map { it.tag }, loc.gps.map { it.tag })
+        for (e in place) assertArrayEquals(e.value, loc.gps.first { it.tag == e.tag }.value)
 
         val date = exifOf(keep(Policy(date = true), Cat.DATE))!!
         assertEquals(listOf(0x0112, 0x0132), date.ifd0.map { it.tag })
@@ -154,10 +157,12 @@ class JpegTest {
         assertArrayEquals(Jpeg.clean(full, default), out)
         assertEquals(-1, Bin.indexOf(out, "1731911172000"))
 
-        // Clip allowed: everything after the picture stays exactly as it was.
+        // Clip allowed: it stays exactly where and as it was, and Samsung's time stamp is wiped where it sits.
         val p = Policy(motion = true)
         val kept = Jpeg.clean(shot, p)
-        assertArrayEquals(tail, kept.copyOfRange(kept.size - tail.size, kept.size))
+        val after = kept.copyOfRange(kept.size - tail.size, kept.size)
+        assertEquals(-1, Bin.indexOf(kept, "1731911172000"))
+        assertArrayEquals(tail, after.also { ascii("1731911172000").copyInto(it, Bin.indexOf(tail, "1731911172000")) })
         assertEquals(Cat.MOTION or Cat.ROTATION or Cat.COLOUR, cats(kept))
         assertTrue(Jpeg.inspect(ArraySrc(kept), p).safeUnder(p))
         assertArrayEquals(pictureBytes(full), pictureBytes(kept))
@@ -258,7 +263,10 @@ class JpegTest {
         val newBase = mpf.start.toInt() + 8
         val newGainAt = newBase + Bin.u32be(out, newBase + 50 + 16 + 8).toInt()
         assertEquals(0xFF.toByte(), out[newGainAt]); assertEquals(0xD8.toByte(), out[newGainAt + 1])
-        assertArrayEquals(gain, out.copyOfRange(newGainAt, newGainAt + gain.size))
+        // The HDR layer is where it was, with the picture untouched and only its own EXIF block wiped.
+        val kept = out.copyOfRange(newGainAt, newGainAt + gain.size)
+        assertArrayEquals(pictureBytes(gain), pictureBytes(kept))
+        assertEquals(-1, Bin.indexOf(kept, "Exif"))
         assertEquals(img.end, Bin.u32be(out, newBase + 50 + 4))
         assertEquals(3, countPictures(out))
         assertEquals(-1, Bin.indexOf(out, "2026:11:18"))

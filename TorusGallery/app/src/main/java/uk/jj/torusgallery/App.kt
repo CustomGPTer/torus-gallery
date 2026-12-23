@@ -90,6 +90,7 @@ object Shoot {
         val target = dir.ifEmpty { camera }
         // A session is only needed when there is something to do to the shots.
         val needed = target != camera || AutoStamp.on || Prefs.cleansInto(target)
+        if (!CameraLauncher.available(ctx)) return "The camera app could not be opened."
         if (needed) {
             if (!Perms.allFiles()) return "Torus Gallery needs \"All files access\" before it can file photos."
             try {
@@ -101,7 +102,7 @@ object Shoot {
             Prefs.useShootDir(target)
         }
         if (!CameraLauncher.launch(ctx)) {
-            if (needed) SessionService.stop(ctx)
+            if (needed) SessionService.stop(ctx, justAsked = true)
             return "The camera app could not be opened."
         }
         return null

@@ -54,8 +54,18 @@ object Store {
         }
     }
 
-    /** The hidden name a file has while it is being written, so no gallery ever shows it half-done. */
-    fun tempName(name: String): String = ".making_$name"
+    /** Every scratch file made here carries this and a number nobody else would use, so only our own are ever cleared away. */
+    private val SCRATCH = Regex("^\\.torus-(making|old)-[0-9a-f]{12}-.+")
+
+    private fun number(): String = "%012x".format(java.security.SecureRandom().nextLong() and 0xFFFFFFFFFFFFL)
+
+    /** The hidden name a file has while it is being written, so no gallery ever shows it half-done. Different every time, so two jobs never share one. */
+    fun tempName(name: String): String = ".torus-making-${number()}-$name"
+
+    private val locks = Array(64) { Any() }
+
+    /** One change at a time to any one photo: a second one waits for the first to finish. */
+    fun <T> changing(file: File, job: () -> T): T = synchronized(locks[(file.path.hashCode() and 0x7fffffff) % locks.size], job)
 
     /** Moves a file. A straight rename when possible, otherwise copy, check, delete. */
     fun moveFile(src: File, dest: File): Boolean {
@@ -63,18 +73,13 @@ object Store {
         dest.parentFile?.mkdirs()
         if (src.renameTo(dest)) return true
         return try {
-            val time = src.lastModified()
-            src.copyTo(dest, overwrite = false)
-            if (dest.length() == src.length()) {
-                dest.setLastModified(time)
-                src.delete()
-                true
-            } else {
+            if (!copyFile(src, dest)) return false
+            // A move is only a move once the old one has gone. If it will not go, the copy is taken away again.
+            if (src.delete() || !src.exists()) true else {
                 dest.delete()
                 false
             }
         } catch (e: Exception) {
-            dest.delete()
             false
         }
     }
@@ -85,9 +90,11 @@ object Store {
         dir.mkdirs()
         val tmp = File(dir, tempName(dest.name))
         return try {
-            tmp.delete()
-            src.copyTo(tmp, overwrite = false)
-            if (tmp.length() != src.length()) {
+            java.io.FileOutputStream(tmp).use { o ->
+                src.inputStream().use { it.copyTo(o, 256 * 1024) }
+                o.fd.sync()
+            }
+            if (dest.exists() || tmp.length() != src.length()) {
                 tmp.delete()
                 return false
             }
@@ -108,8 +115,7 @@ object Store {
      */
     fun swapIn(tmp: File, file: File): Boolean {
         if (tmp.renameTo(file)) return true
-        val bak = File(file.parentFile, ".old_" + file.name)
-        bak.delete()
+        val bak = File(file.parentFile, ".torus-old-${number()}-" + file.name)
         if (!file.renameTo(bak)) return false
         if (!tmp.renameTo(file)) {
             bak.renameTo(file)
@@ -149,18 +155,31 @@ object Store {
     }
 
     /** Puts moved photos back where they were. Returns how many went back. */
-    fun moveBack(ctx: Context, moves: List<Moved>): Int {
-        val back = ArrayList<Moved>()
-        for (m in moves) {
+    fun moveBack(ctx: Context, moves: List<Moved>): Int = moveAllBack(ctx, moves).size
+
+    /** The same, giving each move undone and where the photo ended up. Last first, so that a name one photo took from another is free again when it is needed. */
+    fun moveAllBack(ctx: Context, moves: List<Moved>): List<Pair<Moved, File>> {
+        val back = ArrayList<Pair<Moved, File>>()
+        for (m in moves.asReversed()) {
             val dir = m.from.parentFile ?: continue
             val dest = if (m.from.exists()) File(dir, Naming.uniqueName(m.from.name) { File(dir, it).exists() }) else m.from
             if (moveFile(m.to, dest)) {
                 followed(ctx, m.to, dest)
-                back.add(Moved(m.to, dest))
+                back.add(m to dest)
             }
         }
-        announce(ctx, back.map { it.from }, back.map { it.to })
-        return back.size
+        announce(ctx, back.map { it.first.to }, back.map { it.second })
+        return back
+    }
+
+    /** What became of a photo put in the bin, kept with its bin entry: a new photo that takes its old name never gets its tags. */
+    private fun binName(b: File, stamp: Long, i: Int, name: String): File {
+        var n = i
+        while (true) {
+            val f = File(b, "${stamp}_${n}_$name")
+            if (!f.exists()) return f
+            n += 1000
+        }
     }
 
     /** Copies photos into another album. Returns the copies. */
@@ -312,18 +331,21 @@ object Store {
      * days), then the folder itself is removed if nothing else is left in it.
      * Folders inside it are not touched.
      */
-    fun deleteAlbum(ctx: Context, dir: File): List<BinEntry> {
+    fun deleteAlbum(ctx: Context, dir: File, media: List<File> = albumFiles(dir)): List<BinEntry> {
         if (isSystemFolder(dir.path)) return emptyList()
-        val media = (dir.listFiles { f -> f.isFile && Naming.isMedia(f.name) } ?: emptyArray()).toList()
         val binned = toBin(ctx, media)
         val left = dir.listFiles() ?: emptyArray()
-        if (left.all { it.isFile && (it.name == HIDE_MARKER || it.name.startsWith(".making_") || it.name.startsWith(".old_")) }) {
+        if (left.all { it.isFile && (it.name == HIDE_MARKER || SCRATCH.matches(it.name)) }) {
             left.forEach { it.delete() }
             dir.delete()
         }
         if (!dir.exists()) runOnMain { Prefs.folderGone(dir.path); Library.refilter() }
         return binned
     }
+
+    /** The photos and videos really in an album's folder, whether or not Torus Gallery is showing them. */
+    fun albumFiles(dir: File): List<File> =
+        (dir.listFiles { f -> f.isFile && Naming.isMedia(f.name) } ?: emptyArray()).sortedBy { it.name }
 
     private fun mediaUnder(d: File): List<File> =
         d.walkTopDown().filter { it.isFile && Naming.isMedia(it.name) }.toList()
@@ -379,30 +401,55 @@ object Store {
         return out.sortedBy { it.lastModified() }
     }
 
-    /** Finishes a cut-short session: files, stamps and cleans what it left behind. Returns how many were dealt with. */
-    fun fileStranded(ctx: Context, shots: List<File>, targetDir: String): Int {
+    /** One shot left behind, the album it was meant for, and (when it had already been moved) where it is. */
+    class Stranded(val file: File, val dir: String, val moved: File? = null)
+
+    /** [unclean]: filed, but still holding details that should have been taken out. [left]: still in the camera folder. */
+    class Filed(val done: Int, val unclean: List<File>, val left: List<Stranded>)
+
+    fun fileStranded(ctx: Context, shots: List<File>, targetDir: String): Int = fileStranded(ctx, shots.map { Stranded(it, targetDir) }).done
+
+    /** Finishes a cut-short session: files, stamps and cleans what it left behind, each shot into its own album. */
+    fun fileStranded(ctx: Context, shots: List<Stranded>): Filed {
         val pairNames = HashMap<String, String>()
         val gone = ArrayList<File>()
         val made = ArrayList<File>()
+        val unclean = ArrayList<File>()
+        val left = ArrayList<Stranded>()
         var n = 0
-        for (f in shots) {
-            val inPlace = f.parent == targetDir
-            val dest = if (inPlace) f else filedDest(f.parent ?: "", f.name, f.lastModified(), targetDir, pairNames)
+        for (s in shots) {
+            val f = s.file
+            val before = s.moved
+            if (before != null && !f.exists()) {
+                // Moved just before the phone cut in: only the cleaning can be missing (stamping again would print the date twice).
+                if (before.isFile && !cleaned(ctx, before, s.dir)) unclean.add(before)
+                if (before.isFile) { made.add(before); n++ }
+                continue
+            }
+            if (!f.exists()) continue
+            val inPlace = f.parent == s.dir
+            val dest = if (inPlace) f else filedDest(f.parent ?: "", f.name, f.lastModified(), s.dir, pairNames)
             if (inPlace || moveFile(f, dest)) {
                 AutoStamp.apply(ctx, dest)
-                if (Prefs.cleansInto(targetDir)) {
-                    try {
-                        Work.inPlace(ctx, dest)
-                    } catch (_: Throwable) {
-                    }
-                }
+                if (!cleaned(ctx, dest, s.dir)) unclean.add(dest)
                 if (!inPlace) gone.add(f)
                 made.add(dest)
                 n++
-            }
+            } else left.add(s)
         }
         announce(ctx, gone, made)
-        return n
+        return Filed(n, unclean, left)
+    }
+
+    /** Takes the hidden details out of a filed shot if its album asks for that. False when it should have been cleaned and is not. */
+    fun cleaned(ctx: Context, file: File, dir: String): Boolean {
+        if (!Prefs.cleansInto(dir)) return true
+        return try {
+            val r = Work.inPlace(ctx, file)
+            r.file != null && r.safe
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     // ---------- 30-day bin ----------
@@ -426,10 +473,17 @@ object Store {
         val out = ArrayList<BinEntry>()
         val stamp = System.currentTimeMillis()
         for ((i, f) in files.withIndex()) {
-            val dest = File(b, "${stamp}_${i}_${f.name}")
+            val dest = binName(b, stamp, i, f.name)
+            // Written down first: if the phone stops part way, the bin still knows where the photo came from.
+            val entry = try { db.binAdd(dest.absolutePath, f.absolutePath) } catch (_: Exception) { null }
+            if (entry == null || entry.id <= 0) continue
             if (moveFile(f, dest)) {
-                out.add(db.binAdd(dest.absolutePath, f.absolutePath))
+                // Its tags and favourite go into the bin with it.
+                followed(ctx, f, dest)
+                out.add(entry)
                 gone.add(f)
+            } else {
+                try { db.binRemove(entry.id) } catch (_: Exception) {}
             }
         }
         announce(ctx, gone, emptyList())
@@ -446,20 +500,27 @@ object Store {
             parent.mkdirs()
             val dest = File(parent, Naming.uniqueName(orig.name) { File(parent, it).exists() })
             if (!moveFile(src, dest)) continue
+            // Only what went into the bin with it comes back. A newer photo under the old name keeps its own tags.
+            if (db.knows(src.path)) followed(ctx, src, dest)
             db.binRemove(e.id)
-            if (dest.path != orig.path) followed(ctx, orig, dest)
             back.add(dest)
         }
         announce(ctx, emptyList(), back)
         return back.size
     }
 
-    fun deleteForever(ctx: Context, e: BinEntry) {
-        File(e.binPath).delete()
+    /** Deletes one for good. False when the phone would not: it then stays in the bin's list, to be tried again. */
+    fun deleteForever(ctx: Context, e: BinEntry): Boolean {
+        val f = File(e.binPath)
+        // Not there and the bin itself out of reach (storage not ready) is not the same as gone.
+        if (!f.delete() && (f.exists() || !binDir.isDirectory)) return false
         val db = Db.get(ctx)
         db.binRemove(e.id)
-        // Its favourite, tags and note go too, unless another photo now has that name.
+        db.forget(e.binPath)
+        runOnMain { Favs.forget(listOf(e.binPath)); Meta.forget(listOf(e.binPath)) }
+        // From before tags went into the bin with a photo: forgotten too, unless another photo now has that name.
         if (!File(e.originalPath).exists()) db.forget(e.originalPath)
+        return true
     }
 
     fun binBytes(ctx: Context): Long = Db.get(ctx).binList().sumOf { File(it.binPath).length() }
@@ -467,13 +528,28 @@ object Store {
     /** Clears anything that has been in the bin longer than 30 days. */
     fun purgeBin(ctx: Context) {
         val cutoff = System.currentTimeMillis() - BIN_DAYS * 24L * 60 * 60 * 1000
+        if (!binDir.isDirectory) return
         val db = Db.get(ctx)
+        val known = HashSet<String>()
         for (e in db.binList()) {
             val f = File(e.binPath)
-            if (!f.exists()) db.binRemove(e.id)
-            else if (e.deletedAt < cutoff) deleteForever(ctx, e)
+            known.add(f.name)
+            if (!f.exists()) {
+                if (db.knows(e.binPath) && File(e.originalPath).exists()) followed(ctx, f, File(e.originalPath))
+                db.binRemove(e.id)
+            } else if (e.deletedAt < cutoff) deleteForever(ctx, e)
+        }
+        // A photo in the bin's folder that the list does not know (an older version was stopped part way): back on the list, so it can be put back.
+        for (f in binDir.listFiles().orEmpty()) {
+            if (!f.isFile || f.name in known) continue
+            val m = BIN_NAME.matchEntire(f.name) ?: continue
+            // Asked again, because something may have been deleted since the list was read. (It goes on the list before the file is moved.)
+            if (db.binHas(f.absolutePath)) continue
+            db.binAdd(f.absolutePath, File(albumsRoot, "Put back/${m.groupValues[1]}").absolutePath)
         }
     }
+
+    private val BIN_NAME = Regex("^\\d{12,14}_\\d+_(.+)$")
 
     /** Where zips and PDF reports are saved: Internal storage/Documents/Torus Gallery. */
     val exportDir: File get() = File(storage, "Documents/Torus Gallery")

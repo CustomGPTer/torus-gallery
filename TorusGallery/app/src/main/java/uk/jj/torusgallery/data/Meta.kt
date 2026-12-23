@@ -28,6 +28,14 @@ import java.util.Locale
 object Meta {
     private val map = mutableStateMapOf<String, PhotoMeta>()
     private val EMPTY = PhotoMeta()
+    /** Changes are made here one after another, never two at once. */
+    val queue = Dispatchers.IO.limitedParallelism(1)
+    /** Saved but not yet on screen: the next change builds on these, not on what the screen still shows. */
+    private val waiting = java.util.concurrent.ConcurrentHashMap<String, PhotoMeta>()
+    /** Photos whose notes were taken off here while the file itself still holds them. They are not read back in from the file. */
+    private val cleared = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun wasCleared(path: String): Boolean = path in cleared
     @Volatile private var loaded = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -40,6 +48,7 @@ object Meta {
         val app = ctx.applicationContext
         scope.launch {
             val all = Db.get(app).metas()
+            cleared.addAll(Db.get(app).clearedMetas())
             withContext(Dispatchers.Main) {
                 map.putAll(all)
                 tick++
@@ -60,10 +69,10 @@ object Meta {
     }
 
     /** Every tag in use, most used first, with how many photos carry it. */
-    fun allTags(): List<Pair<String, Int>> {
+    fun allTags(visible: Set<String>? = null): List<Pair<String, Int>> {
         val counts = LinkedHashMap<String, Int>()
         val shown = HashMap<String, String>()
-        for (m in map.values) for (t in m.tags) {
+        for ((p, m) in map) if (visible == null || p in visible) for (t in m.tags) {
             val k = Tags.key(t)
             counts[k] = (counts[k] ?: 0) + 1
             shown.putIfAbsent(k, t)
@@ -83,21 +92,30 @@ object Meta {
      * many photos could not have it written into the file itself (it is still
      * saved in the app for those).
      */
-    fun save(ctx: Context, files: List<File>, change: (PhotoMeta) -> PhotoMeta): Int {
+    @Synchronized
+    fun save(ctx: Context, files: List<File>, intoFiles: Boolean = Prefs.writeMeta, change: (PhotoMeta) -> PhotoMeta): Int {
         val db = Db.get(ctx)
         var notInFile = 0
         val updates = HashMap<String, PhotoMeta>()
         for (f in files) {
-            val before = map[f.path] ?: EMPTY
+            val before = waiting[f.path] ?: map[f.path] ?: EMPTY
             val after = change(before).let { PhotoMeta(it.tags.map { t -> Tags.clean(t) }.filter { t -> t.isNotEmpty() }, it.note.trim(), it.rating.coerceIn(0, 5)) }
             db.setMeta(f.path, after)
             updates[f.path] = after
-            if (Prefs.writeMeta && Naming.isJpegName(f.name)) {
-                if (!writeInto(ctx, f, after)) notInFile++
-            }
+            waiting[f.path] = after
+            val written = intoFiles && Naming.isJpegName(f.name) && writeInto(ctx, f, after)
+            if (intoFiles && Naming.isJpegName(f.name) && !written) notInFile++
+            // Taken off here but still in the file: remembered, or the next look through the photos would bring it back.
+            if (after.isEmpty && !before.isEmpty && !written && Naming.isJpegName(f.name)) {
+                cleared.add(f.path)
+                db.setMetaCleared(f.path)
+            } else cleared.remove(f.path)
         }
         post {
-            for ((p, m) in updates) if (m.isEmpty) map.remove(p) else map[p] = m
+            for ((p, m) in updates) {
+                if (m.isEmpty) map.remove(p) else map[p] = m
+                waiting.remove(p, m)
+            }
             tick++
         }
         return notInFile
@@ -108,13 +126,14 @@ object Meta {
      * is built beside the photo, checked, then swapped in; the picture and
      * everything the camera wrote are untouched, and the file keeps its date.
      */
-    private fun writeInto(ctx: Context, file: File, m: PhotoMeta): Boolean {
+    private fun writeInto(ctx: Context, file: File, m: PhotoMeta): Boolean = Store.changing(file) { writeNow(ctx, file, m) }
+
+    private fun writeNow(ctx: Context, file: File, m: PhotoMeta): Boolean {
         val dir = file.parentFile ?: return false
         val tmp = File(dir, Store.tempName(file.name))
         val time = file.lastModified()
         val sizeBefore = file.length()
         return try {
-            tmp.delete()
             if (!XmpJpeg.rewrite(file, tmp, m.tags, m.note, m.rating)) {
                 tmp.delete()
                 return false
@@ -153,7 +172,7 @@ object Meta {
         val db = Db.get(ctx)
         val fresh = HashMap<String, PhotoMeta>()
         for ((path, m) in found) {
-            if (m.isEmpty || map[path] != null) continue
+            if (m.isEmpty || map[path] != null || waiting[path] != null || path in cleared) continue
             val clean = PhotoMeta(m.tags.map { Tags.clean(it) }.filter { it.isNotEmpty() }, m.note.trim(), m.rating.coerceIn(0, 5))
             if (clean.isEmpty) continue
             db.setMeta(path, clean)
@@ -180,6 +199,7 @@ object Meta {
     }
 
     fun moved(old: String, new: String) = post {
+        if (cleared.remove(old)) cleared.add(new)
         val m = map.remove(old) ?: return@post
         map[new] = m
         tick++

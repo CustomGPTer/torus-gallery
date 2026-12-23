@@ -267,7 +267,7 @@ class PrivateScreensTest {
         assertTrue("No recovery code was shown", code != null)
         assertEquals(PState.OPEN, Private.state)
         settle(600)
-        rule.onNodeWithText(code!!).assertExists()
+        for ((i, g) in code!!.split("-").withIndex()) rule.onNodeWithText(if (i < 3) "$g-" else g).assertExists()
         snap("p04_recovery_code")
         rule.onNodeWithText("I have written it down somewhere safe").performClick()
         settle(300)

@@ -26,6 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import uk.jj.torusgallery.data.Library
 import uk.jj.torusgallery.data.Prefs
 import uk.jj.torusgallery.session.SessionBus
@@ -38,6 +40,22 @@ import uk.jj.torusgallery.ui.GalleryTheme
  * open. Pick an album and it closes, leaving you back in the camera.
  */
 class SwitchAlbumActivity : ComponentActivity() {
+    private var unlocked by androidx.compose.runtime.mutableStateOf(false)
+
+    /** The album list has names and covers in it, so it keeps to the app lock like everything else. */
+    private fun unlock() = uk.jj.torusgallery.ui.Lock.ask(this, "Unlock Torus Gallery") {
+        uk.jj.torusgallery.ui.Lock.passed()
+        unlocked = true
+        Library.start(this)
+    }
+
+    override fun onStop() {
+        if (unlocked) uk.jj.torusgallery.ui.Lock.left()
+        super.onStop()
+        // Not left open behind another app with the albums on show.
+        if (unlocked && !isChangingConfigurations) finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
@@ -46,7 +64,9 @@ class SwitchAlbumActivity : ComponentActivity() {
             finish()
             return
         }
-        Library.start(this)
+        if (Prefs.secureScreen) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        unlocked = !uk.jj.torusgallery.ui.Lock.needed()
+        if (unlocked) Library.start(this) else unlock()
         setContent {
             GalleryTheme {
                 Box(
@@ -74,7 +94,10 @@ class SwitchAlbumActivity : ComponentActivity() {
                                 modifier = Modifier.padding(horizontal = 24.dp),
                             )
                             Spacer(Modifier.height(8.dp))
-                            AlbumList(
+                            if (!unlocked) androidx.compose.foundation.layout.Row(Modifier.padding(horizontal = 16.dp)) {
+                                androidx.compose.material3.TextButton(onClick = { unlock() }) { Text("Unlock to see your albums") }
+                                androidx.compose.material3.TextButton(onClick = { SessionService.stop(this@SwitchAlbumActivity); finish() }) { Text("Stop shooting") }
+                            } else AlbumList(
                                 exclude = null,
                                 withCamera = true,
                                 current = session.folderRel,

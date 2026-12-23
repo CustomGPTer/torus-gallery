@@ -39,6 +39,9 @@ object Work {
     /** The day a file's own date is set to when "reset file date" is on: 1 January 2000. */
     private const val FIXED_DATE = 946_684_800_000L
 
+    /** True when the settings ask for the file's own date to be reset and it is not that date yet. */
+    fun dateToReset(f: File): Boolean = Prefs.resetFileDate && f.lastModified() / 1000 != FIXED_DATE / 1000
+
     /** The most that is held in memory to be able to put a video back as it was. */
     private const val UNDO_LIMIT = 48L * 1024 * 1024
 
@@ -138,7 +141,7 @@ object Work {
             return Outcome(null, false, "This kind of file cannot be cleaned.", unsupported = true)
         }
         val dest = File(dir, Naming.uniqueName(Naming.safeCopyName(src.name)) {
-            File(dir, it).exists() || File(dir, Store.tempName(it)).exists()
+            File(dir, it).exists()
         })
         val tmp = File(dir, Store.tempName(dest.name))
         val report = try {
@@ -159,7 +162,9 @@ object Work {
     }
 
     /** Cleans the file where it is, keeping its name and folder. */
-    fun inPlace(ctx: Context, src: File): Outcome {
+    fun inPlace(ctx: Context, src: File): Outcome = Store.changing(src) { cleanNow(ctx, src) }
+
+    private fun cleanNow(ctx: Context, src: File): Outcome {
         val p = Prefs.policy
         val dir = src.parentFile ?: return Outcome(null, false, "That file cannot be reached.")
         if (kindOf(src) == MediaKind.VIDEO) {
@@ -171,6 +176,7 @@ object Work {
                 return Outcome(null, false, "The video could not be cleaned.")
             }
             if (r != null) {
+                if (!p.location) Places.cleaned(ctx, src)
                 Scanner.put(ctx, src, r)
                 Store.scan(ctx, listOf(src))
                 return Outcome(src, r.safeUnder(p))
@@ -188,7 +194,7 @@ object Work {
         val time = tmp.lastModified()
         if (!tmp.renameTo(src)) {
             // Some folders will not swap a file in one step: take the old one away first.
-            val aside = File(dir, ".old_" + src.name)
+            val aside = File(dir, Store.tempName("old-" + src.name))
             if (!src.renameTo(aside)) {
                 tmp.delete()
                 return Outcome(null, false, "The phone would not let that file be changed.")
@@ -201,6 +207,7 @@ object Work {
             aside.delete()
         }
         src.setLastModified(time)
+        if (!p.location) Places.cleaned(ctx, src)
         Scanner.put(ctx, src, report)
         Store.scan(ctx, listOf(src))
         return Outcome(src, report.safeUnder(p))
@@ -211,10 +218,9 @@ object Work {
      * returns a cleaned copy in the app's own scratch space, ready to pass on.
      * The original is never changed.
      */
-    fun forSharing(ctx: Context, uri: Uri): Outcome {
-        val p = Prefs.policy
+    fun forSharing(ctx: Context, uri: Uri, into: File? = null, p: Policy = Prefs.policy): Outcome {
         val inDir = File(ctx.cacheDir, "in").apply { mkdirs() }
-        val outDir = File(ctx.cacheDir, "share").apply { mkdirs() }
+        val outDir = (into ?: File(ctx.cacheDir, "share")).apply { mkdirs() }
         val raw = File(inDir, "in_" + System.nanoTime())
         try {
             val stream = ctx.contentResolver.openInputStream(uri) ?: return Outcome(null, false, "That file could not be opened.")
@@ -231,7 +237,10 @@ object Work {
             do {
                 out = File(outDir, Naming.forSharing(Prefs.nextShareSeq(), ext))
             } while (out.exists())
-            Media.clean(raw, out, p)
+            // Clean already: the copy just taken is passed on, under a plain name that gives nothing away.
+            if (Media.inspect(raw, p).safeUnder(p)) {
+                if (!raw.renameTo(out)) raw.copyTo(out)
+            } else Media.clean(raw, out, p)
             val report = Media.inspect(out, null)
             return Outcome(out, report.safeUnder(p))
         } catch (e: BadFile) {

@@ -68,12 +68,42 @@ class PickActivity : ComponentActivity() {
     private var unlocked by mutableStateOf(false)
     private var busy by mutableStateOf<String?>(null)
 
+    private var asked = false
+
+    private fun unlock() = Lock.ask(this, "Unlock Torus Gallery") {
+        Lock.passed()
+        unlocked = true
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // The same rule as the app itself, every time this screen comes back.
+        if (!Lock.needed()) unlocked = true
+        else if (!unlocked && !asked) { asked = true; unlock() }
+    }
+
+    override fun onStop() {
+        if (unlocked) Lock.left()
+        if (!isChangingConfigurations) { unlocked = !Prefs.lockOn; asked = false }
+        super.onStop()
+    }
+
+    /** The exact types the asking app can take: its own list when it gives one, else the one type it names. */
+    internal fun types(intent: Intent?): List<String> {
+        val list = intent?.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.filter { !it.isNullOrBlank() }.orEmpty()
+        return list.ifEmpty { listOfNotNull(intent?.type?.takeIf { it.isNotBlank() }) }.ifEmpty { listOf("*/*") }.map { it.lowercase().substringBefore(';').trim() }
+    }
+
+    internal fun takes(types: List<String>, mime: String): Boolean = types.any { t ->
+        t == "*/*" || t == mime || (t.endsWith("/*") && mime.startsWith(t.dropLast(1))) ||
+            // One type goes by two names.
+            (t == "image/jpg" && mime == "image/jpeg")
+    }
+
     /** Which kinds the asking app wants: photos, videos or both. */
     internal fun wants(intent: Intent?): Pair<Boolean, Boolean> {
-        val types = ArrayList<String>()
-        intent?.type?.let { types.add(it) }
-        intent?.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)?.let { types.addAll(it) }
-        if (types.isEmpty() || types.any { it == "*/*" }) return true to true
+        val types = types(intent)
+        if (types.any { it == "*/*" }) return true to true
         return types.any { it.startsWith("image/") } to types.any { it.startsWith("video/") }
     }
 
@@ -83,14 +113,19 @@ class PickActivity : ComponentActivity() {
         Prefs.init(this)
         enableEdgeToEdge()
         setResult(Activity.RESULT_CANCELED)
+        // Set before anything is drawn, not after the first frame.
+        if (Prefs.secureScreen) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         val many = intent?.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false) == true
         val (photos, videos) = wants(intent)
-        unlocked = !Prefs.lockOn
-        if (!unlocked) Lock.ask(this, "Unlock Torus Gallery") { unlocked = true }
+        val wanted = types(intent)
 
         setContent {
             GalleryTheme {
                 val ready = Perms.allFiles() && Prefs.introDone
+                androidx.compose.runtime.SideEffect {
+                    if (Prefs.secureScreen) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                }
                 LaunchedEffect(ready, unlocked) { if (ready && unlocked) Library.start(this@PickActivity) }
                 val selection = remember { Selection() }
                 var safe by remember { mutableStateOf(Prefs.shareMode == Prefs.SHARE_SAFE) }
@@ -98,7 +133,24 @@ class PickActivity : ComponentActivity() {
                 var menu by remember { mutableStateOf(false) }
                 val all = Library.all
                 val items = remember(all, dir, photos, videos) {
-                    all.filter { m -> (if (m.isVideo) videos else photos) && (dir == null || m.dir == dir) }
+                    val known = HashMap<String, Boolean>()
+                    all.filter { m ->
+                        (dir == null || m.dir == dir) && known.getOrPut(uk.jj.torusgallery.core.Naming.ext(m.name)) { takes(wanted, Actions.mime(m.file)) }
+                    }
+                }
+                // Nothing about the library, not even an album's name, until it is unlocked.
+                if (!unlocked) {
+                    Scaffold(topBar = {
+                        TopAppBar(
+                            navigationIcon = { IconButton(onClick = { finish() }) { Icon(Icons.Rounded.Close, "Cancel") } },
+                            title = { Text("Torus Gallery is locked", style = MaterialTheme.typography.titleLarge) },
+                        )
+                    }) { pad ->
+                        Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = { unlock() }) { Text("Unlock Torus Gallery") }
+                        }
+                    }
+                    return@GalleryTheme
                 }
                 val what = if (photos && videos) "photos and videos" else if (videos) "videos" else "photos"
                 Scaffold(
@@ -159,7 +211,6 @@ class PickActivity : ComponentActivity() {
                                 "Open Torus Gallery once first and give it access to your photos. Then come back here.",
                                 modifier = Modifier.padding(32.dp),
                             )
-                            !unlocked -> TextButton(onClick = { Lock.ask(this@PickActivity, "Unlock Torus Gallery") { unlocked = true } }) { Text("Unlock Torus Gallery") }
                             busy != null -> Row(verticalAlignment = Alignment.CenterVertically) {
                                 CircularProgressIndicator(strokeWidth = 2.5.dp)
                                 Spacer(Modifier.width(16.dp))
@@ -173,6 +224,7 @@ class PickActivity : ComponentActivity() {
                                 selection = selection,
                                 onOpen = { m -> if (many) selection.toggle(m.path) else done(listOf(m), safe) },
                                 modifier = Modifier.fillMaxSize(),
+                                canSelect = many,
                             )
                         }
                     }
@@ -189,11 +241,13 @@ class PickActivity : ComponentActivity() {
             var failed = 0
             if (safe) {
                 busy = "Making safe…"
+                // The switch says without where, when and which phone, so those go whatever the Privacy settings let stay elsewhere.
+                val strict = Prefs.policy.copy(location = false, date = false, device = false)
                 withContext(Dispatchers.IO) {
                     for ((i, m) in chosen.withIndex()) {
                         if (chosen.size > 1) busy = "Making safe… ${i + 1} of ${chosen.size}"
-                        val out = try { Work.forSharing(this@PickActivity, Uri.fromFile(m.file)) } catch (e: Throwable) { null }
-                        if (out?.file != null && out.safe) files.add(out.file) else {
+                        val out = try { Work.forSharing(this@PickActivity, Uri.fromFile(m.file), p = strict) } catch (e: Throwable) { null }
+                        if (out?.file != null && out.safe && takes(types(intent), Actions.mime(out.file))) files.add(out.file) else {
                             out?.file?.delete()
                             failed++
                         }
@@ -210,7 +264,14 @@ class PickActivity : ComponentActivity() {
                 )
             }
             if (files.isEmpty()) return@launch
-            val uris = files.map { Actions.uriFor(this@PickActivity, it) }
+            // Left and locked while it was being got ready: nothing is handed over until it is unlocked again.
+            while (!unlocked) kotlinx.coroutines.delay(200)
+            val uris = try {
+                files.map { require(it.isFile); Actions.uriFor(this@PickActivity, it) }
+            } catch (_: Exception) {
+                Actions.toast(this@PickActivity, if (files.size == 1) "That photo can no longer be read. Choose another." else "One of those can no longer be read. Choose again.")
+                return@launch
+            }
             val result = Intent().addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             result.setDataAndType(uris[0], Actions.mime(files[0]))
             if (uris.size > 1) {

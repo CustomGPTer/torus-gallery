@@ -105,6 +105,6 @@ object Timeline {
         bytes >= 1024L * 1024 * 1024 -> String.format(Locale.UK, "%.1f GB", bytes / (1024.0 * 1024 * 1024))
         bytes >= 1024L * 1024 -> String.format(Locale.UK, "%.1f MB", bytes / (1024.0 * 1024))
         bytes <= 0 -> "0 KB"
-        else -> "${bytes / 1024 + 1} KB"
+        else -> "${1 + (bytes - 1) / 1024} KB"
     }
 }

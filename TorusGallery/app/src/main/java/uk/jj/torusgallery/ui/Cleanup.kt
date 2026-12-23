@@ -109,7 +109,7 @@ fun CleanupScreen(nav: Nav) {
     val ctx = LocalContext.current
     val all = Library.all
     // Look-alikes and blurry photos fill in as the photos are looked at.
-    val looked = Indexer.done / 100
+    val looked = Indexer.rev / 8 + (if (Indexer.running) 0 else 1_000_000)
     val running = Indexer.running
     val found by produceState<Map<Cleanup.Kind, Cleanup.Found>?>(null, all, looked, running) {
         value = withContext(Dispatchers.Default) { Cleanup.Kind.entries.associateWith { Cleanup.find(it, all) } }
@@ -210,15 +210,15 @@ private fun PickCell(item: MediaItem, picked: Boolean, badge: String?, caption: 
 
 /** One kind of clean-up: tick what should go, then send it to the bin. */
 @Composable
-fun CleanupKindScreen(kind: Cleanup.Kind, nav: Nav) {
+fun CleanupKindScreen(kind: Cleanup.Kind, nav: Nav, keep: Screen.CleanupKind = remember { Screen.CleanupKind(kind) }) {
     val ops = LocalOps.current
     val all = Library.all
-    val looked = Indexer.done / 100
+    val looked = Indexer.rev / 8 + (if (Indexer.running) 0 else 1_000_000)
     val found by produceState<Cleanup.Found?>(null, all, looked) {
         value = withContext(Dispatchers.Default) { Cleanup.find(kind, all) }
     }
-    var picked by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var touched by remember { mutableStateOf(false) }
+    var picked by keep::picked
+    var touched by keep::touched
     val f = found
     val grouped = f != null && f.groups.isNotEmpty()
     val pool = remember(f) { if (f == null) emptyList() else if (f.groups.isNotEmpty()) f.groups.flatMap { it.items } else f.loose }
@@ -226,9 +226,17 @@ fun CleanupKindScreen(kind: Cleanup.Kind, nav: Nav) {
     LaunchedEffect(f) {
         if (f == null) return@LaunchedEffect
         val here = pool.mapTo(HashSet()) { it.path }
-        picked = if (!touched && f.groups.isNotEmpty()) f.spare.mapTo(HashSet()) { it.path } else picked.filterTo(HashSet()) { it in here }
+        val next = if (!touched && f.groups.isNotEmpty()) f.spare.mapTo(HashSet()) { it.path } else picked.filterTo(HashSet()) { it in here }
+        // One of every set always stays.
+        for (g in f.groups) if (g.items.all { it.path in next }) next.remove(g.items.first().path)
+        picked = next
     }
     fun toggle(p: String) {
+        val set = f?.groups?.firstOrNull { g -> g.items.any { it.path == p } }
+        if (set != null && p !in picked && set.items.all { it.path == p || it.path in picked }) {
+            ops.say("One of each set has to stay. Untick another one first.")
+            return
+        }
         touched = true
         picked = if (p in picked) picked - p else picked + p
     }
@@ -271,7 +279,12 @@ fun CleanupKindScreen(kind: Cleanup.Kind, nav: Nav) {
                                         PickCell(
                                             item = m,
                                             picked = m.path in picked,
-                                            badge = if (m === g.items.first()) (if (kind == Cleanup.Kind.SIMILAR) "Best" else "Keep") else null,
+                                            badge = when {
+                                                m.path in picked -> null
+                                                m === g.items.first() && kind == Cleanup.Kind.SIMILAR -> "Best"
+                                                m === g.items.first { it.path !in picked } -> "Keep"
+                                                else -> null
+                                            },
                                             caption = if (kind == Cleanup.Kind.DUPLICATES) m.album else Timeline.sizeText(m.size),
                                             modifier = Modifier.width(118.dp),
                                             onToggle = { toggle(m.path) },
@@ -306,7 +319,10 @@ fun CleanupKindScreen(kind: Cleanup.Kind, nav: Nav) {
                         Button(
                             enabled = chosen.isNotEmpty(),
                             onClick = {
-                                ops.delete(chosen.map { it.file })
+                                // A file that has changed since it was looked at may no longer be what the list says, so it is left alone.
+                                val same = chosen.filter { it.file.length() == it.size && it.file.lastModified() / 1000 == it.mtime }
+                                if (same.size < chosen.size) ops.say("${plural(chosen.size - same.size)} changed since the list was made and ${if (chosen.size - same.size == 1) "was" else "were"} left alone.")
+                                ops.delete(same.map { it.file })
                                 picked = emptySet()
                                 touched = false
                             },

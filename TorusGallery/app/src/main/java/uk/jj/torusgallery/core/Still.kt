@@ -40,30 +40,37 @@ object Png {
     }
 
     fun inspect(src: Src): Report {
-        if (src.size > 256L * 1024 * 1024) return Report.UNSUPPORTED
-        val d = src.bytes(0, src.size.toInt())
-        val (list, end) = chunks(d)
         val findings = ArrayList<Finding>()
         var cats = 0
         fun add(cat: Int, detail: String) {
             if (findings.none { it.cat == cat && it.detail == detail }) findings.add(Finding(cat, detail))
             cats = cats or cat
         }
-        for (c in list) {
-            when (c.type) {
+        // Only the short head of each chunk is read, so a huge picture takes no more memory than a small one.
+        var pos = 8L
+        var ended = false
+        while (!ended && pos + 12 <= src.size) {
+            val len = src.u32be(pos)
+            if (len > src.size - pos - 12) throw BadFile("PNG is damaged.")
+            val at = pos + 8
+            val type = src.ascii(pos + 4, 4)
+            pos += len + 12
+            when (type) {
+                "IEND" -> ended = true
                 in PICTURE -> {}
                 in COLOUR -> add(Cat.COLOUR, "Colour profile")
                 in TEXT -> add(Cat.OTHER, "Text notes (can hold software, dates, comments)")
                 "tIME" -> add(Cat.DATE, "Date and time changed")
                 "eXIf" -> {
-                    val ex = ExifData.parse(d, c.start + 8, c.dataLen)
+                    val ex = if (len > EXIF_MOST) null else ExifData.parse(src.bytes(at, len.toInt()), 0, len.toInt())
                     if (ex == null || ex.cats() == 0) add(Cat.OTHER, "An EXIF block")
                     else for (f in ex.findings()) add(f.cat, f.detail)
                 }
                 else -> add(Cat.OTHER, "Another app's data block")
             }
         }
-        if (end < d.size) add(Cat.OTHER, "Unknown data after the picture")
+        if (!ended) throw BadFile("PNG ends early.")
+        if (pos < src.size) add(Cat.OTHER, "Unknown data after the picture")
         return Report(true, cats, findings)
     }
 
@@ -95,6 +102,9 @@ object Png {
     }
 }
 
+/** No real camera block comes near this. */
+private const val EXIF_MOST = 8L * 1024 * 1024
+
 /** WebP pictures: the same idea, with WebP's own chunk names. */
 object Webp {
     private val PICTURE = setOf("VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF")
@@ -123,22 +133,27 @@ object Webp {
         if (Bin.startsWith(d, c.start + 8, "Exif\u0000\u0000")) c.start + 14 else c.start + 8
 
     fun inspect(src: Src): Report {
-        if (src.size > 256L * 1024 * 1024) return Report.UNSUPPORTED
-        val d = src.bytes(0, src.size.toInt())
-        val (list, end) = chunks(d)
         val findings = ArrayList<Finding>()
         var cats = 0
         fun add(cat: Int, detail: String) {
             if (findings.none { it.cat == cat && it.detail == detail }) findings.add(Finding(cat, detail))
             cats = cats or cat
         }
-        for (c in list) {
-            when (c.type) {
+        val end = minOf(src.size, 8 + Bin.u32le(src.bytes(4, 4), 0))
+        var pos = 12L
+        while (pos + 8 <= end) {
+            val len = Bin.u32le(src.bytes(pos + 4, 4), 0)
+            if (len > end - pos - 8) throw BadFile("WebP is damaged.")
+            val start = pos + 8
+            val type = src.ascii(pos, 4)
+            pos += minOf(8 + len + (len and 1), end - pos)
+            when (type) {
                 in PICTURE -> {}
                 "ICCP" -> add(Cat.COLOUR, "Colour profile")
                 "EXIF" -> {
-                    val at = tiffAt(d, c)
-                    val ex = ExifData.parse(d, at, c.start + 8 + c.dataLen - at)
+                    val d = if (len > EXIF_MOST) ByteArray(0) else src.bytes(start, len.toInt())
+                    val at = if (Bin.startsWith(d, 0, "Exif\u0000\u0000")) 6 else 0
+                    val ex = if (d.isEmpty()) null else ExifData.parse(d, at, d.size - at)
                     if (ex == null || ex.cats() == 0) add(Cat.OTHER, "An EXIF block")
                     else for (f in ex.findings()) add(f.cat, f.detail)
                 }
@@ -146,7 +161,7 @@ object Webp {
                 else -> add(Cat.OTHER, "Another app's data block")
             }
         }
-        if (end < d.size) add(Cat.OTHER, "Unknown data after the picture")
+        if (end < src.size) add(Cat.OTHER, "Unknown data after the picture")
         return Report(true, cats, findings)
     }
 

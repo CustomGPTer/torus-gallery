@@ -67,20 +67,36 @@ class ViewActivity : ComponentActivity() {
             finish()
             return
         }
-        val type = intent.type ?: try { contentResolver.getType(uri) } catch (_: Exception) { null }
         val name = uri.lastPathSegment ?: ""
-        val isVideo = type?.startsWith("video/") == true || (type == null && Naming.isVideo(name))
-        val file = fileOf(uri)
-        // With the app lock on, only the one item that was handed over is shown, never the album around it.
-        val full = file != null && Perms.allFiles() && Prefs.introDone && !Prefs.lockOn
+        val said = intent.type
 
         setContent {
             GalleryTheme {
+                // The other app may be slow to say what it has handed over, so it is asked away from the screen's own thread.
+                val found by androidx.compose.runtime.produceState<Pair<Boolean, File?>?>(null, uri) {
+                    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val type = said ?: try { contentResolver.getType(uri) } catch (_: Exception) { null }
+                        (type?.startsWith("video/") == true || (type == null && Naming.isVideo(name))) to fileOf(uri)
+                    }
+                }
+                val got = found
+                if (got == null) {
+                    BackHandler { finish() }
+                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                        androidx.compose.material3.CircularProgressIndicator(strokeWidth = 3.dp)
+                    }
+                    return@GalleryTheme
+                }
+                val (isVideo, file) = got
+                // With the app lock on, only the one item that was handed over is shown, never the album around it.
+                val full = file != null && Perms.allFiles() && Prefs.introDone && !Prefs.lockOn
                 if (full && file != null) {
                     val scope = rememberCoroutineScope()
                     val ops = remember { PhotoOps(applicationContext, scope) }
                     val stack = remember { mutableStateListOf<Entry>() }
-                    val nav = remember { Nav(stack, onEmpty = { finish() }) }
+                    val holder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+                    // The viewer is at the bottom of the pile; the editor and the trimmer open on top of it, as they do in the app itself.
+                    val nav = remember { Nav(stack, onGone = { holder.removeState(it) }, onEmpty = { finish() }).also { it.push(Screen.Home) } }
                     LaunchedEffect(Unit) { Library.start(this@ViewActivity) }
                     val loaded = Library.loaded
                     val all = Library.all
@@ -91,11 +107,18 @@ class ViewActivity : ComponentActivity() {
                             else -> Source.Paths(listOf(file.path))
                         }
                     }
-                    BackHandler { finish() }
+                    BackHandler { nav.back() }
                     Box(Modifier.fillMaxSize().background(Color.Black)) {
                         if (source != null) {
                             CompositionLocalProvider(LocalOps provides ops) {
-                                ViewerScreen(source, file.path, nav)
+                                val top = stack.lastOrNull() ?: return@CompositionLocalProvider
+                                holder.SaveableStateProvider(top.id) {
+                                    when (val s = top.screen) {
+                                        is Screen.Edit -> EditorScreen(s.path, nav, s.share)
+                                        is Screen.Trim -> TrimScreen(s.path, nav)
+                                        else -> ViewerScreen(source, file.path, nav)
+                                    }
+                                }
                                 OpsHost(ops)
                             }
                         }
@@ -107,11 +130,14 @@ class ViewActivity : ComponentActivity() {
         }
     }
 
-    /** The real file behind what was handed over, when it is one of the phone's own. */
+    /**
+     * The real file behind what was handed over, when it is one of the phone's own photos. Only the phone's own photo index is
+     * believed about that: any other app could name whatever file it liked, and Delete or Share would then act on the wrong one.
+     */
     private fun fileOf(uri: Uri): File? {
         try {
             if (uri.scheme == "file") return uri.path?.let { File(it) }?.takeIf { it.isFile }
-            if (uri.scheme == "content") {
+            if (uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
                 contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
                     if (c.moveToFirst()) {
                         val p = c.getString(0)

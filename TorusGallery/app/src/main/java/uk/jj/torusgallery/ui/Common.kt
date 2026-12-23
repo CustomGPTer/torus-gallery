@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import uk.jj.torusgallery.core.Naming
 import java.io.File
+import kotlinx.coroutines.launch
 
 /** Sharing and opening photos in other apps. */
 object Actions {
@@ -83,6 +84,7 @@ object Actions {
     fun share(ctx: Context, files: List<File>) {
         if (files.isEmpty()) return
         try {
+            keepShared(ctx, files)
             val uris = ArrayList(files.map { uriFor(ctx, it) })
             val types = files.map { mime(it).substringBefore('/') }.toSet()
             val type = if (types.size == 1) types.first() + "/*" else "*/*"
@@ -149,6 +151,16 @@ object Actions {
             ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: Exception) {
             toast(ctx, "There is no browser on this phone.")
+        }
+    }
+
+    /** Starts an email. With no mail app on the phone the address is copied instead, so it can still be used. */
+    fun email(ctx: Context, address: String) {
+        try {
+            ctx.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$address")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            try { ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Email address", address)) } catch (_: Exception) {}
+            toast(ctx, "There is no email app on this phone. The address has been copied.")
         }
     }
 
@@ -271,17 +283,24 @@ fun TextPrompt(
     /** How much of [initial] starts off selected, so typing replaces it (a file's name without its ending). */
     selectUpTo: Int = initial.length,
     onDismiss: () -> Unit,
-    onSubmit: (String) -> String?,
+    /** Called on the main thread; anything slow in it goes elsewhere. Gives back what was wrong, or null. */
+    onSubmit: suspend (String) -> String?,
 ) {
     var value by remember { mutableStateOf(TextFieldValue(initial, TextRange(0, selectUpTo.coerceIn(0, initial.length)))) }
     var error by remember { mutableStateOf<String?>(null) }
     val focus = remember { FocusRequester() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var working by remember { mutableStateOf(false) }
     fun submit() {
-        val problem = onSubmit(value.text)
-        if (problem == null) onDismiss() else error = problem
+        if (working) return
+        working = true
+        scope.launch {
+            val problem = try { onSubmit(value.text) } finally { working = false }
+            if (problem == null) onDismiss() else error = problem
+        }
     }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!working) onDismiss() },
         title = { Text(title) },
         text = {
             Column {
@@ -302,8 +321,8 @@ fun TextPrompt(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { submit() }) { Text(confirmLabel) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = { submit() }, enabled = !working) { Text(confirmLabel) } },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !working) { Text("Cancel") } },
     )
     LaunchedEffect(Unit) { try { focus.requestFocus() } catch (_: Exception) {} }
 }
@@ -404,4 +423,21 @@ fun ShootButton(label: String, onClick: () -> Unit) {
         containerColor = if (dark) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
         contentColor = if (dark) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
     ) { Icon(androidx.compose.material.icons.Icons.Rounded.PhotoCamera, label) }
+}
+
+/** Today, as a number that changes at midnight, on coming back to the app, and when the phone's time zone changes. */
+@Composable
+fun rememberDay(): Long {
+    var day by remember { mutableStateOf(java.time.LocalDate.now().toEpochDay()) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        day = java.time.LocalDate.now().toEpochDay()
+        onPauseOrDispose { }
+    }
+    LaunchedEffect(day) {
+        val now = java.time.ZonedDateTime.now()
+        val next = now.toLocalDate().plusDays(1).atStartOfDay(now.zone)
+        kotlinx.coroutines.delay(java.time.Duration.between(now, next).toMillis() + 500)
+        day = java.time.LocalDate.now().toEpochDay()
+    }
+    return day
 }

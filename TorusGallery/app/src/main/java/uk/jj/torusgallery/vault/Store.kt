@@ -95,6 +95,13 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
     val index: StateFlow<VaultIndex> = _index
     private val lock = Any()
 
+    /**
+     * True when the newest list could not be read and the one before it was used. While it is, nothing is swept away:
+     * files the older list does not mention may be the newest photos.
+     */
+    @Volatile var degraded = false
+        private set
+
     @Volatile
     var closed = false
         private set
@@ -105,11 +112,19 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
 
     fun load() {
         files.mkdirs()
-        val primary = readIndex(files.index)
+        var primary = readIndex(files.index)
+        // Stopped between putting the old list aside and naming the new one: the new one is complete and waiting.
+        if (primary == null && !files.index.exists() && files.indexTmp.exists()) {
+            primary = readIndex(files.indexTmp)
+            if (primary != null) files.indexTmp.renameTo(files.index)
+        }
         val loaded = primary ?: readIndex(files.indexBak)
         if (loaded == null && (files.index.exists() || files.indexBak.exists())) {
-            throw IOException("The vault index could not be read")
+            throw IOException("The Private album's list could not be read. Nothing has been deleted.")
         }
+        degraded = primary == null && loaded != null
+        // An unreadable list is kept for a rescue, not written over.
+        if (degraded && files.index.exists()) files.index.renameTo(File(files.root, "index.damaged-${System.currentTimeMillis()}"))
         _index.value = loaded ?: VaultIndex()
     }
 
@@ -125,12 +140,21 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
 
     private fun persist(n: VaultIndex) {
         val bytes = J.encodeToString(VaultIndex.serializer(), n).toByteArray(Charsets.UTF_8)
-        sc.encryptTo(SyncOnClose(FileOutputStream(files.indexTmp)), aadIndex).use { it.write(bytes) }
-        if (files.index.exists()) {
-            files.indexBak.delete()
-            files.index.renameTo(files.indexBak)
+        try {
+            sc.encryptTo(SyncOnClose(FileOutputStream(files.indexTmp)), aadIndex).use { it.write(bytes) }
+        } catch (e: IOException) {
+            files.indexTmp.delete()
+            throw e
         }
-        if (!files.indexTmp.renameTo(files.index)) throw IOException("Could not save the vault index")
+        val had = files.index.exists()
+        if (had) {
+            files.indexBak.delete()
+            if (!files.index.renameTo(files.indexBak)) throw IOException("Could not save the album's list")
+        }
+        if (!files.indexTmp.renameTo(files.index)) {
+            if (had) files.indexBak.renameTo(files.index)
+            throw IOException("Could not save the album's list")
+        }
     }
 
     fun update(f: (VaultIndex) -> VaultIndex): VaultIndex = synchronized(lock) {
@@ -139,6 +163,55 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
         persist(n)
         _index.value = n
         n
+    }
+
+    /** A list encrypted for this album, for a backup file that leaves some items out. */
+    fun sealList(n: VaultIndex): ByteArray = ByteArrayOutputStream().also { b ->
+        sc.encryptTo(b, aadIndex).use { it.write(J.encodeToString(VaultIndex.serializer(), n).toByteArray(Charsets.UTF_8)) }
+    }.toByteArray()
+
+    /** Adds back stored files that the list does not mention. Used only after an older list had to be opened. Returns how many. */
+    fun recoverOrphans(): Int {
+        val known = _index.value.items.map { it.id }.toSet()
+        val now = System.currentTimeMillis()
+        val found = files.blobs.listFiles().orEmpty().filter { it.name !in known && ID.matches(it.name) }.mapNotNull { f ->
+            try {
+                var size = 0L
+                val head = ByteArray(16)
+                openBlob(f.name).use { inp ->
+                    val buf = ByteArray(1 shl 18)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        if (size < 16) for (i in 0 until n) { val at = size + i; if (at >= 16) break; head[at.toInt()] = buf[i] }
+                        size += n
+                    }
+                }
+                val mime = sniff(head)
+                val video = mime.startsWith("video/")
+                VItem(id = f.name, name = Private.safeName("Recovered ${f.name.take(6)}", mime), mime = mime, size = size, kind = if (video) Kind.VIDEO else Kind.PHOTO,
+                    added = now, modified = f.lastModified(), hasThumb = File(files.thumbs, f.name).exists())
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (found.isNotEmpty()) update { it.copy(items = it.items + found) }
+        return found.size
+    }
+
+    private fun sniff(h: ByteArray): String {
+        fun at(i: Int, s: String) = String(h, i, s.length, Charsets.ISO_8859_1) == s
+        return when {
+            h[0] == 0xFF.toByte() && h[1] == 0xD8.toByte() -> "image/jpeg"
+            at(1, "PNG") -> "image/png"
+            at(0, "GIF8") -> "image/gif"
+            at(0, "RIFF") && at(8, "WEBP") -> "image/webp"
+            at(4, "ftyp") && (at(8, "heic") || at(8, "heix") || at(8, "mif1") || at(8, "msf1")) -> "image/heic"
+            at(4, "ftyp") && (at(8, "avif") || at(8, "avis")) -> "image/avif"
+            at(4, "ftyp") -> "video/mp4"
+            h[0] == 0x1A.toByte() && h[1] == 0x45.toByte() -> "video/x-matroska"
+            else -> "image/jpeg"
+        }
     }
 
     /** Encrypts [input] into the vault, then reads it back and checks it matches before keeping it. Returns the plain size. */
@@ -232,6 +305,7 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
 
     /** Removes stored data that no entry points at (left by an interrupted import). Returns how many were removed. */
     fun removeOrphans(): Int {
+        if (degraded) return 0
         val known = _index.value.items.map { it.id }.toSet()
         var n = 0
         files.blobs.listFiles()?.forEach { f ->
@@ -253,6 +327,8 @@ class VaultStore(val files: VaultFiles, mk: ByteArray) {
     }
 }
 
+private val ID = Regex("^[0-9a-f]{32}$")
+
 open class BadBackup(message: String) : Exception(message)
 class WrongBackupPassword : BadBackup("Wrong password, or the backup file is damaged")
 
@@ -267,7 +343,23 @@ object Backup {
     private const val T_END = 9
     private val NAME_OK = Regex("^(index\\.bin|blobs/[0-9a-f]{32}|thumbs/[0-9a-f]{32})$")
 
-    fun write(out: OutputStream, password: CharArray, mk: ByteArray, files: VaultFiles, progress: (Long, Long) -> Unit = { _, _ -> }) {
+    /** Writes the whole of [store], leaving out (and naming) anything that no longer opens. [whenMade] goes into the file as its backup date. */
+    fun write(out: OutputStream, password: CharArray, mk: ByteArray, store: VaultStore, whenMade: Long, progress: (Long, Long) -> Unit = { _, _ -> }): Private.BackupResult {
+        val files = store.files
+        val list = store.index.value
+        if (store.closed) throw IllegalStateException("Locked")
+        // Each item is opened from start to end before it is trusted to the backup.
+        val total = list.items.sumOf { it.size }.coerceAtLeast(1) * 2
+        var done = 0L
+        val good = ArrayList<VItem>()
+        val left = ArrayList<String>()
+        for (item in list.items) {
+            val ok = store.verifyBlob(item)
+            if (store.closed) throw IllegalStateException("Locked")
+            if (ok) good.add(item) else left.add(item.name)
+            done += item.size
+            progress(done, total)
+        }
         val salt = Rng.bytes(16)
         val (params, key) = Kdf.deriveAdaptive(password, salt)
         val header = ByteArrayOutputStream()
@@ -278,37 +370,86 @@ object Backup {
         }
         val hb = header.toByteArray()
         out.write(hb)
-        val list = ArrayList<Pair<String, File>>()
-        if (files.index.exists()) list.add("index.bin" to files.index)
-        files.blobs.listFiles()?.filter { !it.name.endsWith(".part") }?.sortedBy { it.name }?.forEach { list.add("blobs/${it.name}" to it) }
-        files.thumbs.listFiles()?.sortedBy { it.name }?.forEach { list.add("thumbs/${it.name}" to it) }
-        val total = list.sumOf { it.second.length() }.coerceAtLeast(1)
-        var done = 0L
+        val parts = ArrayList<Pair<String, File>>()
+        for (item in good) {
+            parts.add("blobs/${item.id}" to store.blobFile(item.id))
+            File(files.thumbs, item.id).takeIf { it.exists() }?.let { parts.add("thumbs/${item.id}" to it) }
+        }
+        val index = store.sealList(list.copy(items = good, lastBackup = whenMade))
         val enc = DataOutputStream(BufferedOutputStream(StreamCrypto(key).encryptTo(out, hb), 1 shl 16))
         key.fill(0)
         enc.writeByte(T_KEY); enc.writeInt(mk.size); enc.write(mk)
+        enc.writeByte(T_FILE); enc.writeUTF("index.bin"); enc.writeLong(index.size.toLong()); enc.write(index)
         val buf = ByteArray(1 shl 18)
-        for ((name, f) in list) {
+        for ((name, f) in parts) {
             if (!NAME_OK.matches(name)) continue
+            if (store.closed) throw IllegalStateException("Locked")
             val len = f.length()
             enc.writeByte(T_FILE); enc.writeUTF(name); enc.writeLong(len)
-            var left = len
+            var togo = len
             FileInputStream(f).use { inp ->
-                while (left > 0) {
-                    val n = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                while (togo > 0) {
+                    val n = inp.read(buf, 0, minOf(buf.size.toLong(), togo).toInt())
                     if (n < 0) throw IOException("A stored file changed while backing up")
                     enc.write(buf, 0, n)
-                    left -= n; done += n
-                    progress(done, total)
+                    togo -= n; done += n
+                    progress(done.coerceAtMost(total), total)
+                    if (store.closed) throw IllegalStateException("Locked")
                 }
             }
         }
         enc.writeByte(T_END)
         enc.close()
+        return Private.BackupResult(good.size, left)
+    }
+
+    /** Reads a finished backup from start to end: the password opens it, the right key is in it, and every item is there whole. */
+    fun check(inp: InputStream, password: CharArray, mk: ByteArray, items: Int) {
+        var blobs = 0
+        val key = read(inp, password) { name, len, src ->
+            if (name.startsWith("blobs/")) blobs++
+            val buf = ByteArray(1 shl 18)
+            var togo = len
+            while (togo > 0) {
+                val n = src.read(buf, 0, minOf(buf.size.toLong(), togo).toInt())
+                if (n < 0) throw BadBackup("This backup is cut short")
+                togo -= n
+            }
+        }
+        val same = MessageDigest.isEqual(key, mk)
+        key.fill(0)
+        if (!same || blobs != items) throw BadBackup("The backup did not read back correctly")
     }
 
     /** Unpacks a backup into an empty vault folder and returns the main key. */
     fun restore(inp: InputStream, password: CharArray, target: VaultFiles, totalBytes: Long = 0, progress: (Long, Long) -> Unit = { _, _ -> }): ByteArray {
+        target.mkdirs()
+        var done = 0L
+        val buf = ByteArray(1 shl 18)
+        try {
+            return read(inp, password) { name, len, src ->
+                var left = len
+                SyncOnClose(FileOutputStream(File(target.root, name))).use { o ->
+                    while (left > 0) {
+                        val n = src.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                        if (n < 0) throw BadBackup("This backup is cut short")
+                        o.write(buf, 0, n)
+                        left -= n; done += n
+                        progress(done, totalBytes)
+                    }
+                }
+            }
+        } catch (e: BadBackup) {
+            target.root.deleteRecursively()
+            throw e
+        } catch (e: IOException) {
+            target.root.deleteRecursively()
+            throw BadBackup("This backup is cut short or damaged, or the phone ran out of space")
+        }
+    }
+
+    /** Walks through a backup, handing each stored file to [each], and returns the main key. */
+    private fun read(inp: InputStream, password: CharArray, each: (String, Long, InputStream) -> Unit): ByteArray {
         val raw = DataInputStream(BufferedInputStream(inp, 1 shl 16))
         val magic = ByteArray(MAGIC.size)
         try { raw.readFully(magic) } catch (e: IOException) { throw BadBackup("This is not a Torus Gallery Private backup") }
@@ -328,35 +469,14 @@ object Backup {
         val mkLen = dec.readInt()
         if (mkLen != 32) throw BadBackup("This backup is damaged")
         val mk = ByteArray(32).also { dec.readFully(it) }
-        target.mkdirs()
-        var done = 0L
-        val buf = ByteArray(1 shl 18)
-        try {
-            while (true) {
-                val t = dec.readUnsignedByte()
-                if (t == T_END) break
-                if (t != T_FILE) throw BadBackup("This backup is damaged")
-                val name = dec.readUTF()
-                val len = dec.readLong()
-                if (!NAME_OK.matches(name) || len < 0) throw BadBackup("This backup is damaged")
-                val f = File(target.root, name)
-                var left = len
-                SyncOnClose(FileOutputStream(f)).use { o ->
-                    while (left > 0) {
-                        val n = dec.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                        if (n < 0) throw BadBackup("This backup is cut short")
-                        o.write(buf, 0, n)
-                        left -= n; done += n
-                        progress(done, totalBytes)
-                    }
-                }
-            }
-        } catch (e: BadBackup) {
-            target.root.deleteRecursively()
-            throw e
-        } catch (e: IOException) {
-            target.root.deleteRecursively()
-            throw BadBackup("This backup is cut short or damaged")
+        while (true) {
+            val t = dec.readUnsignedByte()
+            if (t == T_END) break
+            if (t != T_FILE) throw BadBackup("This backup is damaged")
+            val name = dec.readUTF()
+            val len = dec.readLong()
+            if (!NAME_OK.matches(name) || len < 0) throw BadBackup("This backup is damaged")
+            each(name, len, dec)
         }
         return mk
     }

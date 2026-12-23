@@ -116,7 +116,9 @@ fun PeopleScreen(nav: Nav) {
     var showHidden by remember { mutableStateOf(false) }
     var scanNow by remember { mutableStateOf(false) }
     ScanWhileOpen(scanNow)
-    val all = Faces.people
+    val photos = uk.jj.torusgallery.data.Library.all
+    val known = Faces.people
+    val all = remember(known, photos) { Faces.shown(photos.mapTo(HashSet(photos.size * 2)) { it.path }, known) }
     val shown = remember(all, showHidden) { all.filter { it.hidden == showHidden } }
     val hiddenCount = all.count { it.hidden }
     var menu by remember { mutableStateOf(false) }
@@ -234,12 +236,16 @@ fun PersonScreen(nav: Nav, id: Long) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val ops = LocalOps.current
-    val person = Faces.people.firstOrNull { it.id == id }
     val all = Library.all
+    val known = Faces.people
+    val onShow = remember(known, all) { Faces.shown(all.mapTo(HashSet(all.size * 2)) { it.path }, known) }
+    val person = onShow.firstOrNull { it.id == id }
     val items = remember(person, all) { if (person == null) emptyList() else all.filter { it.path in person.paths } }
     val selection = remember { Selection() }
     var naming by remember { mutableStateOf(false) }
     var merging by remember { mutableStateOf(false) }
+    /** Someone else already has the name just typed: whether the two are one person is asked, never assumed. */
+    var sameName by remember { mutableStateOf<Person?>(null) }
     var menu by remember { mutableStateOf(false) }
     BackHandler(enabled = selection.active) { selection.clear() }
     // Joined to someone else, or every face forgotten: there is nothing left to show here.
@@ -333,19 +339,40 @@ fun PersonScreen(nav: Nav, id: Long) {
             onSubmit = { typed ->
                 val name = typed.trim()
                 if (name.isEmpty()) "Type a name." else {
-                    val same = Faces.people.firstOrNull { it.id != id && it.name.equals(name, ignoreCase = true) }
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            if (same != null) Faces.merge(ctx, id, same.id) else Faces.rename(ctx, id, name)
-                        }
-                        if (same != null) {
-                            ops.say("Put together with the ${same.name} already here.")
-                            nav.replaceTop(Screen.PersonView(same.id))
-                        }
-                    }
+                    val same = onShow.firstOrNull { it.id != id && it.name.equals(name, ignoreCase = true) }
+                    if (same != null) sameName = same
+                    else withContext(Dispatchers.IO) { Faces.rename(ctx, id, name) }
                     null
                 }
             },
+        )
+    }
+
+    sameName?.let { o ->
+        AlertDialog(
+            onDismissRequest = { sameName = null },
+            title = { Text("There is already a ${o.name}") },
+            text = {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                        FaceCircle(person.coverPath, person.coverN, 84)
+                        FaceCircle(o.coverPath, o.coverN, 84)
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text("Are these two the same person? Putting them together cannot be undone. If they are two people with one name, use a surname or a nickname for one of them.")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    sameName = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { Faces.merge(ctx, id, o.id) }
+                        ops.say("Put together with the ${o.name} already here.")
+                        nav.replaceTop(Screen.PersonView(o.id))
+                    }
+                }) { Text("Same person") }
+            },
+            dismissButton = { TextButton(onClick = { sameName = null; naming = true }) { Text("Two people") } },
         )
     }
 
@@ -354,7 +381,7 @@ fun PersonScreen(nav: Nav, id: Long) {
             onDismissRequest = { merging = false },
             title = { Text("Same person as…") },
             text = {
-                val others = Faces.people.filter { it.id != id }
+                val others = onShow.filter { it.id != id }
                 if (others.isEmpty()) Text("Nobody else has been found yet.")
                 else LazyColumn(Modifier.height(380.dp)) {
                     items(others, key = { it.id }) { o ->

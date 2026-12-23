@@ -4,7 +4,6 @@
 package uk.jj.torusgallery.ui
 
 import android.content.Intent
-import android.media.MediaPlayer
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.view.WindowManager
@@ -72,6 +71,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uk.jj.torusgallery.core.Naming
 import uk.jj.torusgallery.data.Prefs
 import java.io.File
@@ -135,64 +135,76 @@ fun SlideshowScreen(paths: List<String>, nav: Nav) {
         step++
     }
 
-    // The clock that moves the photos on.
-    LaunchedEffect(step, playing, seconds) {
-        if (!playing) return@LaunchedEffect
-        delay(seconds * 1000L)
+    // Out of sight, everything waits: the photos, the zoom and the music. Pressing Pause does the same.
+    var away by remember { mutableStateOf(false) }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val o = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_STOP) away = true
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_START) away = false
+        }
+        owner.lifecycle.addObserver(o)
+        onDispose { owner.lifecycle.removeObserver(o) }
+    }
+    val going = playing && !away
+
+    // The clock that moves the photos on. A pause stops it where it is; it carries on from there.
+    val shownFor = remember(step) { longArrayOf(0L) }
+    LaunchedEffect(step, going, seconds) {
+        if (!going) return@LaunchedEffect
+        val since = android.os.SystemClock.elapsedRealtime()
+        try {
+            delay((seconds * 1000L - shownFor[0]).coerceAtLeast(0))
+        } finally {
+            shownFor[0] += android.os.SystemClock.elapsedRealtime() - since
+        }
         go(1)
     }
 
-    // The music: played on a loop while the slideshow plays, paused with it, let go when it closes.
-    // It is got ready in the background: a file kept in an online drive can take a while to arrive, and the
-    // screen must not wait for it.
-    val player = remember { mutableStateOf<MediaPlayer?>(null) }
-    var ready by remember { mutableStateOf(false) }
-    val playingNow = rememberUpdatedState(playing)
-    LaunchedEffect(music, musicOn) {
-        player.value?.release()
-        player.value = null
-        ready = false
-        if (!musicOn || music.isEmpty()) return@LaunchedEffect
-        player.value = try {
-            MediaPlayer().apply {
-                setDataSource(ctx, Uri.parse(music))
-                isLooping = true
-                setOnPreparedListener { mp ->
-                    if (player.value === mp) {
-                        ready = true
-                        if (playingNow.value) mp.start()
-                    }
+    // The music: played on a loop while the slideshow plays, paused with it, let go when it closes. The player opens the
+    // file away from the screen's own thread (one kept in an online drive can take a while to arrive), and makes way for a call.
+    val player = remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
+    var musicGone by remember { mutableStateOf(false) }
+    DisposableEffect(music, musicOn) {
+        val p = if (!musicOn || music.isEmpty()) null else androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build().apply {
+            setAudioAttributes(androidx.media3.common.AudioAttributes.Builder().setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
+            addListener(object : androidx.media3.common.Player.Listener {
+                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                    musicOn = false
+                    musicGone = true
                 }
-                setOnErrorListener { mp, _, _ ->
-                    if (player.value === mp) musicOn = false
-                    true
-                }
-                prepareAsync()
-            }
-        } catch (e: Exception) {
-            musicOn = false
-            null
+            })
+            setMediaItem(androidx.media3.common.MediaItem.fromUri(Uri.parse(music)))
+            prepare()
+        }
+        player.value = p
+        onDispose {
+            player.value = null
+            p?.release()
         }
     }
-    LaunchedEffect(playing, ready) {
-        val p = player.value ?: return@LaunchedEffect
-        if (!ready) return@LaunchedEffect
-        try { if (playing) p.start() else p.pause() } catch (_: Exception) {}
-    }
-    DisposableEffect(Unit) { onDispose { player.value?.release(); player.value = null } }
+    LaunchedEffect(going, player.value) { player.value?.let { if (going) it.play() else it.pause() } }
 
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
-            val name = try {
-                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
-            } catch (e: Exception) { null } ?: "Music"
             music = uri.toString()
-            musicName = Naming.base(name)
+            musicName = "Music"
+            musicGone = false
             musicOn = true
-            Prefs.updateSlideMusic(music, musicName)
+            scope.launch {
+                val name = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                    } catch (e: Exception) { null }
+                } ?: "Music"
+                if (music == uri.toString()) {
+                    musicName = Naming.base(name)
+                    Prefs.updateSlideMusic(music, musicName)
+                }
+            }
         }
     }
 
@@ -204,8 +216,10 @@ fun SlideshowScreen(paths: List<String>, nav: Nav) {
         Crossfade(targetState = step to index, animationSpec = tween(900), label = "slides") { (n, i) ->
             val zoom = remember(n) { Animatable(Slides.drift(n)[0]) }
             val d = Slides.drift(n)
-            LaunchedEffect(n, motion) {
-                if (motion) zoom.animateTo(d[1], tween(seconds * 1000 + 900, easing = LinearEasing))
+            LaunchedEffect(n, motion, going) {
+                // Stopped part way by a pause, it goes on from there in the time that was left.
+                val left = ((d[1] - zoom.value) / (d[1] - d[0])).coerceIn(0f, 1f)
+                if (motion && going) zoom.animateTo(d[1], tween(((seconds * 1000 + 900) * left).toInt(), easing = LinearEasing))
             }
             val path = paths[i]
             AsyncImage(
@@ -274,7 +288,7 @@ fun SlideshowScreen(paths: List<String>, nav: Nav) {
                     }
                     AssistChip(
                         onClick = { pick.launch(arrayOf("audio/*")) },
-                        label = { Text(if (music.isEmpty()) "Choose music" else musicName.ifEmpty { "Music" }, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        label = { Text(if (musicGone) "That music cannot be opened. Choose another" else if (music.isEmpty()) "Choose music" else musicName.ifEmpty { "Music" }, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
             }

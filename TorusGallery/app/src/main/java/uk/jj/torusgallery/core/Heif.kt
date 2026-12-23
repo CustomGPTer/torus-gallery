@@ -79,7 +79,7 @@ object Heif {
             if (!isExif && !isXmp && !isOther) continue
             val ext = places[item.id]
             val total = ext?.sumOf { it.len } ?: 0L
-            if (ext == null || ext.isEmpty() || total <= 0 || total > 64L * 1024 * 1024 ||
+            if (ext == null || ext.isEmpty() || total <= 0 || total > 16L * 1024 * 1024 ||
                 ext.any { it.pos < 0 || it.len < 0 || it.pos + it.len > src.size }
             ) {
                 add(Cat.OTHER, "An information block that cannot be reached")
@@ -165,18 +165,23 @@ object Heif {
         val hasTail = clipBox || top.junkFrom >= 0
         var newLength = -1L
         if (hasTail) {
-            val names = Sef.blockNames(src, cut)
-            val motion = clipBox || names.any { it.startsWith("MotionPhoto") }
-            when {
-                motion -> add(Cat.MOTION, "A short video clip after the picture")
-                names.isNotEmpty() -> add(Cat.SAMSUNG, "Samsung's own data after the picture")
-                else -> add(Cat.OTHER, "Unknown data after the picture")
+            // The clip's own box, when it has one, then whatever is past the last box.
+            val clips = top.boxes.drop(i + 1).filter { it.type == "mpvd" }
+            val found = ArrayList<Finding>()
+            for (c in clips) if (!Boxes.allZero(src, c.body, c.end)) {
+                found.add(Finding(Cat.MOTION, "A short video clip after the picture"))
+                found.addAll(Tail.inClip(SliceSrc(src, c.body, c.end)))
             }
+            if (top.junkFrom >= 0) found.addAll(Tail.look(src, top.junkFrom))
+            for (f in found) add(f.cat, f.detail)
             if (p != null) {
-                val keep = p.samsung || (p.motion && motion)
+                val keep = p.samsung || (p.motion && found.any { it.cat == Cat.MOTION })
                 if (!keep && furthest <= cut) {
                     newLength = cut
                     patches.removeAll { it.pos >= cut }
+                } else {
+                    for (c in clips) if (p.motion) patches.addAll(Tail.cleanClip(SliceSrc(src, c.body, c.end), c.body, p)) else patches.add(Patch.zeros(c.body, c.bodyLen))
+                    if (top.junkFrom >= 0) patches.addAll(Tail.wipe(src, top.junkFrom, p))
                 }
             }
         }
